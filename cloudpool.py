@@ -2351,6 +2351,8 @@ def xor_bytes(left: bytes, right: bytes) -> bytes:
 
 
 def cmd_ec(args: argparse.Namespace) -> int:
+    print("Note: `ec` is experimental. It is not part of the pooled drive,"
+          " and it is slow on large files.")
     action = args.action or "split"
     if action == "split":
         return ec_split(args)
@@ -2494,7 +2496,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--name", required=True)
     q.set_defaults(func=cmd_service)
 
-    p = sub.add_parser("ec", help="split a file into shards that survive lost members")
+    p = sub.add_parser("ec", help="experimental: split a file into shards that survive lost members")
     p.set_defaults(func=cmd_ec, action=None)
     esub = p.add_subparsers(dest="action")
     q = esub.add_parser("split", help="make k data shards and n-k parity shards")

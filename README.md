@@ -367,22 +367,6 @@ python cloudpool.py stats --json
 `migrate` reads the `upstreams` line of the union, adds each remote, and
 sets the local folder if an upstream is a folder.
 
-## Split a file so a lost member does not lose the file
-
-A pool holds one copy. If you want a file to survive the loss of one or
-two members, split it into shards and put the shards on different
-members. This is erasure coding, and it is a separate command, not part
-of the mount.
-
-```bash
-python cloudpool.py ec split big.zip --k 3 --n 5 --dest ./shards
-python cloudpool.py ec join ./shards --output rebuilt.zip
-```
-
-`--k 3 --n 5` makes 5 shards; any 3 of them rebuild the file, so 2 may
-be lost. The maths is Galois field (GF 256) and runs in plain Python, so
-it is fine for documents and slow for very large files.
-
 ## Update the provider list from a URL
 
 ```bash
@@ -461,15 +445,34 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
   plugin that raises an error only printed a warning.
 - `init` ran with answers piped in, `migrate` read a test union and added
   its two members, and `completion` printed a script for each shell.
-- `ec split --k 3 --n 5` then `ec join` rebuilt a 4 KB random file byte
-  for byte after two shards were deleted, in three different lost-shard
-  cases. With only 2 of 5 shards it stopped with a clear error.
+- The experimental `ec` command (see the end of this file): `ec split --k 3
+  --n 5` then `ec join` rebuilt a 4 KB random file byte for byte after two
+  shards were deleted, in three different lost-shard cases. With only 2 of
+  5 shards it stopped with a clear error. Only small files were tried.
 - `providers sync` read a provider JSON from a file URL, saved it and
   merged it into the list (25 providers then). A bad URL exits 1.
 
 The MEGA account here was logged in once by the account holder with
 `rclone config`. Other providers were not added, because each one needs
 its own login.
+
+## Experimental: split a file into shards
+
+This part is experimental. It is not how the pooled drive works. You can
+ignore it and use the pool as a normal drive.
+
+`ec` splits one file into shards, so a lost member does not lose the
+file. It is a separate command that copies no data to the pool. The
+maths runs in plain Python and is slow on large files. Treat it as a
+test, not as a backup plan.
+
+```bash
+python cloudpool.py ec split big.zip --k 3 --n 5 --dest ./shards
+python cloudpool.py ec join ./shards --output rebuilt.zip
+```
+
+`--k 3 --n 5` makes 5 shards; any 3 of them rebuild the file. Only
+files of a few kilobytes were tested.
 
 ## License
 
