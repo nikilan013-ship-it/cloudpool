@@ -31,7 +31,7 @@ Here is the state of that list:
 
 Run `python cloudpool.py services` for the current table in the tool.
 
-One account per living provider sums to 89 GB with the table above,
+One account per living provider sums to 129 GB with the table above,
 not 36 TB. That is more than 400 times short of 36 TB. Extra accounts
 do not fix this: most providers forbid several free accounts per person,
 and they delete idle or duplicated accounts.
@@ -127,6 +127,42 @@ python cloudpool.py pool
 Unmount: press Ctrl+C in the mount window. On Windows you can also
 right-click the drive and choose Eject.
 
+## Providers are data, not code
+
+The provider list lives in `providers.json`, not in the script. Edit it,
+or add your own file, and the code stays the same. cloudpool reads the
+registry in this order, first match wins:
+
+1. `--providers-file PATH`
+2. the `CLOUDPOOL_PROVIDERS_FILE` environment variable
+3. `~/.cloudpool/providers.json`
+4. `providers.json` next to the script
+5. the copy built into the script, used only when no file is found
+
+Files in `~/.cloudpool/providers/custom/` are added on top of that
+result, so your own entries win.
+
+```bash
+python cloudpool.py providers list                 # table of providers
+python cloudpool.py providers list --alive --json  # live ones, as JSON
+python cloudpool.py providers show mega            # one provider, as JSON
+python cloudpool.py providers search s3-compatible # find by word or tag
+python cloudpool.py providers add mynas \
+    --type webdav --url https://nas.local --free-gb 0 --tags self-hosted
+python cloudpool.py providers remove mediafire     # hide one
+python cloudpool.py providers validate             # check rclone type names
+python cloudpool.py providers export > mine.json
+python cloudpool.py providers import mine.json
+```
+
+`validate` asks rclone which backends this build knows, and reports an
+entry whose type is wrong. It found two real problems when it was
+written: rclone 1.76 has no MediaFire and no Icedrive backend, so those
+two entries are marked `verify` and `add` refuses them with a reason.
+
+Two kinds of entry do not work through rclone at all: one with an empty
+`rclone_type`, and a `status` of `dead`. `add` says so and stops.
+
 ## Use it from code
 
 The pool is a normal rclone remote, so every rclone command works:
@@ -162,6 +198,9 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
   `21.5 GB` for MEGA and `30.0 GB` for the folder, and `mount` made `X:`.
   A file written to `X:` landed in the folder. A file copied to `mega:`
   showed up on `X:` after the one minute dir cache time. Reads worked.
+- `providers list`, `show`, `search`, `add`, `remove`, `validate`,
+  `export` and `import` were run. `validate` found the two providers that
+  rclone 1.76 cannot reach (MediaFire, Icedrive).
 
 Not tested with a real cloud account on this machine: that needs the
 account holder to finish the login once.

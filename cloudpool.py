@@ -26,6 +26,14 @@ from pathlib import Path
 VERSION = "1.0.0"
 POOL_NAME = "cloudpool"
 
+# The provider registry is data, not code. Priority, high to low:
+#   1. --providers-file PATH
+#   2. CLOUDPOOL_PROVIDERS_FILE
+#   3. ~/.cloudpool/providers.json
+#   4. providers.json next to this script
+#   5. the built-in copy below (a fallback, used only when no file is found)
+# Files in ~/.cloudpool/providers/custom/*.json are added on top of the result.
+#
 # free_gb: real free tier at sign-up, December 2026. Where a service asks
 # for tasks or referrals, this is the sign-up amount.
 SERVICES = [
@@ -49,12 +57,12 @@ SERVICES = [
     },
     {
         "id": "mediafire",
-        "rclone_type": "mediafire",
+        "rclone_type": "",
         "url": "https://www.mediafire.com/",
         "free_gb": 10,
         "max_file": "10 GB (free)",
-        "status": "alive",
-        "note": "More space from tasks.",
+        "status": "verify",
+        "note": "More space from tasks, but rclone 1.76 has no MediaFire backend.",
     },
     {
         "id": "box",
@@ -76,12 +84,12 @@ SERVICES = [
     },
     {
         "id": "icedrive",
-        "rclone_type": "icedrive",
+        "rclone_type": "",
         "url": "https://icedrive.net/",
         "free_gb": 10,
         "max_file": "no hard cap",
-        "status": "alive",
-        "note": "Free plan has no client-side encryption.",
+        "status": "verify",
+        "note": "Free plan has no client-side encryption, and rclone 1.76 has no Icedrive backend.",
     },
     {
         "id": "koofr",
@@ -194,8 +202,84 @@ SERVICES = [
 ]
 
 SERVICE_INDEX = {s["id"]: s for s in SERVICES}
+PROVIDERS: dict[str, dict] = {}
+REGISTRY_SOURCE = "built-in"
 GB = 1000 ** 3
 TB = 1000 ** 4
+ROOT = Path(__file__).resolve().parent
+
+
+def custom_provider_dir() -> Path:
+    return state_dir() / "providers" / "custom"
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _entries(data: dict):
+    """Yield (id, entry) from either {id: entry} or one entry with an "id"."""
+    if isinstance(data.get("id"), str):
+        yield data["id"], {k: v for k, v in data.items() if k != "id"}
+        return
+    for pid, entry in data.items():
+        if isinstance(entry, dict):
+            yield pid, entry
+
+
+def provider_sources(explicit: str | None = None) -> list[Path]:
+    paths = []
+    if explicit:
+        paths.append(Path(explicit).expanduser())
+    env = os.environ.get("CLOUDPOOL_PROVIDERS_FILE")
+    if env:
+        paths.append(Path(env).expanduser())
+    paths.append(state_dir() / "providers.json")
+    paths.append(ROOT / "providers.json")
+    return paths
+
+
+def load_providers(explicit: str | None = None) -> tuple[dict[str, dict], str]:
+    """Return (registry, source label). Custom files are merged last."""
+    registry: dict[str, dict] | None = None
+    source = "built-in"
+    for path in provider_sources(explicit):
+        if not path.is_file():
+            continue
+        data = _read_json(path)
+        if data:
+            registry = {pid: dict(entry) for pid, entry in _entries(data)}
+            source = str(path)
+            break
+    if registry is None:
+        registry = {s["id"]: {k: v for k, v in s.items() if k != "id"} for s in SERVICES}
+
+    for path in sorted(custom_provider_dir().glob("*.json")) if custom_provider_dir().is_dir() else []:
+        for pid, entry in _entries(_read_json(path)):
+            registry[pid] = {**registry.get(pid, {}), **entry}
+
+    # A file can mark an entry as removed. Drop it from the live registry.
+    registry = {pid: e for pid, e in registry.items() if e.get("status") != "removed"}
+    return registry, source
+
+
+def get_rclone_backends() -> set[str]:
+    """Backend type names that this rclone build knows."""
+    if not rclone():
+        return set()
+    proc = run_rclone(["help", "backends"])
+    names = set()
+    for line in (proc.stdout or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.endswith(":"):
+            continue
+        names.add(stripped.split()[0].lower())
+    return names
 
 
 # ----------------------------------------------------------------- helpers
@@ -278,21 +362,21 @@ def upstream_of(member: str) -> str:
 def cmd_services(args: argparse.Namespace) -> int:
     print(f"{'ID':<11}{'FREE':>7}  {'STATUS':<7}{'MAX FILE':<18}PROVIDER")
     print("-" * 78)
-    for service in SERVICES:
-        free = f"{service['free_gb']} GB" if service["free_gb"] else "-"
+    for service in SERVICE_INDEX.values():
+        free = f"{service.get('free_gb') or 0} GB" if service.get("free_gb") else "-"
         print(
-            f"{service['id']:<11}{free:>7}  {service['status']:<7}"
-            f"{service['max_file']:<18}{service['url']}"
+            f"{service['id']:<11}{free:>7}  {service.get('status', 'verify'):<7}"
+            f"{service.get('max_file', '-') :<18}{service.get('url', '')}"
         )
-    alive = sum(s["free_gb"] for s in SERVICES if s["status"] == "alive")
+    alive = sum(int(s.get("free_gb") or 0) for s in SERVICE_INDEX.values() if s.get("status") == "alive")
     print("-" * 78)
     print(f"One account per living provider: {alive} GB. That is {alive / 1000:.2f} TB, not 36 TB.")
     print("Some providers give more with tasks, referrals or a paid plan.")
     print("Run `cloudpool.py services --notes` for the catch on each one.")
     if args.notes:
         print()
-        for service in SERVICES:
-            print(f"{service['id']}: {service['note']}")
+        for service in SERVICE_INDEX.values():
+            print(f"{service['id']}: {service.get('note', '')}")
     return 0
 
 
@@ -302,7 +386,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"error: unknown service '{args.service}'.", file=sys.stderr)
         print("Known: " + ", ".join(SERVICE_INDEX), file=sys.stderr)
         return 2
-    if service["status"] == "dead":
+    if service.get("status") == "dead":
         print(f"error: {args.service} has no working storage service.", file=sys.stderr)
         print(f"  {service['note']}", file=sys.stderr)
         return 2
@@ -559,6 +643,185 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_providers(args: argparse.Namespace) -> int:
+    action = args.action or "list"
+    handler = {
+        "list": providers_list,
+        "show": providers_show,
+        "add": providers_add,
+        "remove": providers_remove,
+        "validate": providers_validate,
+        "search": providers_search,
+        "export": providers_export,
+        "import": providers_import,
+    }.get(action)
+    if handler is None:
+        print(f"error: unknown action '{action}'.", file=sys.stderr)
+        return 2
+    return handler(args)
+
+
+def providers_list(args: argparse.Namespace) -> int:
+    items = list(SERVICE_INDEX.values())
+    tag = getattr(args, "tag", None)
+    if tag:
+        items = [s for s in items if tag.lower() in [t.lower() for t in s.get("tags", [])]]
+    if getattr(args, "alive", False):
+        items = [s for s in items if s.get("status") == "alive"]
+    if getattr(args, "json", False):
+        print(json.dumps(PROVIDERS, indent=2))
+        return 0
+    if not items:
+        print("No provider matches.")
+        return 0
+    print(f"{'ID':<12}{'FREE':>7}  {'STATUS':<7}{'TIER':<11}TAGS")
+    print("-" * 78)
+    for s in items:
+        free = f"{s['free_gb']} GB" if s.get("free_gb") else "-"
+        tags = ",".join(s.get("tags", [])) or "-"
+        print(
+            f"{s['id']:<12}{free:>7}  {s.get('status', 'verify'):<7}"
+            f"{str(s.get('tier', '-')):<11} {tags}"
+        )
+    print("-" * 78)
+    print(f"{len(items)} provider(s). Registry from: {REGISTRY_SOURCE}")
+    return 0
+
+
+def providers_show(args: argparse.Namespace) -> int:
+    service = SERVICE_INDEX.get(args.id)
+    if not service:
+        print(f"error: unknown provider '{args.id}'.", file=sys.stderr)
+        return 2
+    print(json.dumps(service, indent=2))
+    return 0
+
+
+def _write_custom(entry: dict) -> Path:
+    folder = custom_provider_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{entry['id']}.json"
+    path.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _parse_tags(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
+def providers_add(args: argparse.Namespace) -> int:
+    pid = args.id.strip().lower().replace(" ", "-")
+    if pid in SERVICE_INDEX:
+        print(f"error: '{pid}' is already in the registry. Use `providers show {pid}`.", file=sys.stderr)
+        return 2
+    entry = {
+        "id": pid,
+        "rclone_type": args.type,
+        "display_name": args.display_name or pid,
+        "url": args.url or "",
+        "free_gb": args.free_gb or 0,
+        "max_file": args.max_file or "-",
+        "status": "alive",
+        "tier": args.tier or "free",
+        "note": args.note or "",
+        "tags": _parse_tags(args.tags),
+    }
+    path = _write_custom(entry)
+    print(f"Added provider '{pid}' (rclone type '{args.type}').")
+    print(f"Saved to: {path}")
+    if args.type and rclone() and get_rclone_backends() and args.type.lower() not in get_rclone_backends():
+        print(f"warning: rclone does not know the backend '{args.type}'. Check the type name.")
+    return 0
+
+
+def providers_remove(args: argparse.Namespace) -> int:
+    pid = args.id
+    if pid not in SERVICE_INDEX:
+        print(f"error: unknown provider '{pid}'.", file=sys.stderr)
+        return 2
+    path = _write_custom({"id": pid, "status": "removed"})
+    print(f"Removed provider '{pid}' from the registry.")
+    print(f"Saved to: {path}  (delete that file to bring it back)")
+    return 0
+
+
+def providers_validate(args: argparse.Namespace) -> int:
+    backends = get_rclone_backends()
+    dead = [s for s in SERVICE_INDEX.values() if s.get("status") == "dead"]
+    problems = []
+    for pid, entry in SERVICE_INDEX.items():
+        status = entry.get("status", "")
+        if status not in ("alive", "verify", "dead"):
+            problems.append(f"{pid}: status '{status}' is not alive, verify or dead")
+        if status == "dead":
+            continue
+        rtype = (entry.get("rclone_type") or "").strip()
+        if not rtype:
+            # status "verify" already says "not usable yet", so that is not a problem.
+            if status == "alive":
+                problems.append(f"{pid}: no rclone_type, so it cannot be added")
+        elif backends and rtype.lower() not in backends:
+            problems.append(f"{pid}: rclone has no backend '{rtype}'")
+        if not isinstance(entry.get("free_gb", 0), (int, float)):
+            problems.append(f"{pid}: free_gb is not a number")
+    print(f"Checked {len(SERVICE_INDEX)} provider(s), {len(dead)} marked dead.")
+    if not backends:
+        print("rclone was not found, so backend names were not checked.")
+    if problems:
+        for line in problems:
+            print(f"  problem: {line}")
+        print(f"{len(problems)} problem(s).")
+        return 1
+    print("No problems found.")
+    return 0
+
+
+def providers_search(args: argparse.Namespace) -> int:
+    word = args.text.lower()
+    hits = []
+    for pid, entry in SERVICE_INDEX.items():
+        blob = " ".join(
+            str(entry.get(key, "")) for key in ("note", "url", "display_name", "rclone_type")
+        ) + " " + " ".join(entry.get("tags", []))
+        if word in pid.lower() or word in blob.lower():
+            hits.append(entry)
+    if not hits:
+        print(f"No provider matches '{args.text}'.")
+        return 0
+    for entry in hits:
+        free = f"{entry['free_gb']} GB" if entry.get("free_gb") else "-"
+        print(f"{entry['id']:<12}{free:>7}  {entry.get('status', 'verify'):<7}{entry.get('note', '')}")
+    print(f"\n{len(hits)} match(es).")
+    return 0
+
+
+def providers_export(args: argparse.Namespace) -> int:
+    print(json.dumps(PROVIDERS, indent=2))
+    return 0
+
+
+def providers_import(args: argparse.Namespace) -> int:
+    path = Path(args.path).expanduser()
+    if not path.is_file():
+        print(f"error: '{path}' is not a file.", file=sys.stderr)
+        return 2
+    data = _read_json(path)
+    entries = {pid: entry for pid, entry in _entries(data)}
+    if not entries:
+        print(f"error: no providers found in {path}.", file=sys.stderr)
+        return 2
+    folder = custom_provider_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    for pid, entry in entries.items():
+        target = folder / f"{pid}.json"
+        target.write_text(json.dumps({"id": pid, **entry}, indent=2) + "\n", encoding="utf-8")
+        print(f"Imported '{pid}' -> {target}")
+    print(f"{len(entries)} provider(s) imported into {folder}")
+    return 0
+
+
 # ----------------------------------------------------------------- entry
 
 
@@ -569,7 +832,47 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Storage limits are real. Read the README before you count on many terabytes.",
     )
     parser.add_argument("--version", action="version", version=f"cloudpool {VERSION}")
+    parser.add_argument(
+        "--providers-file",
+        help="use this provider registry file instead of the default ones",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("providers", help="inspect and edit the provider registry")
+    p.set_defaults(func=cmd_providers)
+    psub = p.add_subparsers(dest="action")
+    q = psub.add_parser("list", help="list providers")
+    q.add_argument("--json", action="store_true", help="print the registry as JSON")
+    q.add_argument("--tag", help="show only providers with this tag")
+    q.add_argument("--alive", action="store_true", help="show only live providers")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("show", help="print one provider as JSON")
+    q.add_argument("id")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("add", help="add your own provider")
+    q.add_argument("id")
+    q.add_argument("--type", required=True, help="rclone backend type, for example b2")
+    q.add_argument("--free-gb", type=float, default=0, help="free space in GB")
+    q.add_argument("--url", help="provider web page")
+    q.add_argument("--tags", help="comma separated tags")
+    q.add_argument("--tier", help="free, freemium, paid or self-hosted")
+    q.add_argument("--max-file", help="biggest file the free plan takes")
+    q.add_argument("--display-name", help="name to show")
+    q.add_argument("--note", help="one line about the catch")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("remove", help="hide a provider from the registry")
+    q.add_argument("id")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("validate", help="check rclone types and fields")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("search", help="find a provider by word or tag")
+    q.add_argument("text")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("export", help="print the registry as JSON")
+    q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("import", help="read providers from a JSON file")
+    q.add_argument("path")
+    q.set_defaults(func=cmd_providers)
 
     p = sub.add_parser("services", help="list free tiers and whether they still exist")
     p.add_argument("--notes", action="store_true", help="show the catch for each provider")
@@ -612,8 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global PROVIDERS, SERVICE_INDEX, REGISTRY_SOURCE
     parser = build_parser()
     args = parser.parse_args(argv)
+    PROVIDERS, REGISTRY_SOURCE = load_providers(getattr(args, "providers_file", None))
+    SERVICE_INDEX = {pid: {**entry, "id": pid} for pid, entry in PROVIDERS.items()}
     return args.func(args)
 
 

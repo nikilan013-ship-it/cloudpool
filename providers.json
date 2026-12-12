@@ -1,0 +1,300 @@
+{
+  "mega": {
+    "rclone_type": "mega",
+    "display_name": "MEGA",
+    "url": "https://mega.io/",
+    "free_gb": 20,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "End-to-end encrypted. Transfer quota limits downloads.",
+    "tags": ["encrypted", "e2e", "quota-limited"],
+    "tier": "free",
+    "auth": "login",
+    "capabilities": {
+      "checksum": "md5",
+      "mtime": true,
+      "server_side_copy": false,
+      "max_parallel": 4
+    },
+    "quota": { "daily_download_gb": 5, "monthly_download_gb": 150 },
+    "bonus": {
+      "referral_gb": 5,
+      "max_referrals": 10,
+      "achievements": { "mobile_app": 5, "sync_client": 10 }
+    },
+    "idle_policy": { "days": 180, "action": "quota_reduce" }
+  },
+  "google": {
+    "rclone_type": "drive",
+    "display_name": "Google Drive",
+    "url": "https://drive.google.com/",
+    "free_gb": 15,
+    "max_file": "5 TB",
+    "status": "alive",
+    "note": "15 GB shared with Gmail and Photos.",
+    "tags": ["workspace", "collaborative"],
+    "tier": "freemium",
+    "capabilities": {
+      "checksum": "md5",
+      "mtime": true,
+      "server_side_copy": true,
+      "max_parallel": 8
+    },
+    "quota": { "daily_upload_gb": 750 }
+  },
+  "mediafire": {
+    "rclone_type": "",
+    "display_name": "MediaFire",
+    "url": "https://www.mediafire.com/",
+    "free_gb": 10,
+    "max_file": "10 GB (free)",
+    "status": "verify",
+    "note": "More space from tasks, but rclone 1.76 has no MediaFire backend, so the pool cannot use it yet.",
+    "tags": ["tasks", "no-rclone-backend"],
+    "tier": "free"
+  },
+  "box": {
+    "rclone_type": "box",
+    "display_name": "Box",
+    "url": "https://www.box.com/",
+    "free_gb": 10,
+    "max_file": "250 MB",
+    "status": "alive",
+    "note": "250 MB file cap and 10 GB/month download cap on free.",
+    "tags": ["enterprise", "limited"],
+    "tier": "free",
+    "quota": { "monthly_download_gb": 10 }
+  },
+  "pcloud": {
+    "rclone_type": "pcloud",
+    "display_name": "pCloud",
+    "url": "https://www.pcloud.com/",
+    "free_gb": 2,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "2 GB at sign-up, 10 GB after tasks and referrals. Idle accounts are deleted.",
+    "tags": ["tasks", "referrals", "idle-delete"],
+    "tier": "free",
+    "bonus": {
+      "referral_gb": 1,
+      "max_referrals": 10,
+      "achievements": { "mobile_app": 1, "sync_client": 4 }
+    },
+    "idle_policy": { "days": 365, "action": "delete" }
+  },
+  "icedrive": {
+    "rclone_type": "",
+    "display_name": "Icedrive",
+    "url": "https://icedrive.net/",
+    "free_gb": 10,
+    "max_file": "no hard cap",
+    "status": "verify",
+    "note": "Free plan has no client-side encryption, and rclone 1.76 has no Icedrive backend.",
+    "tags": ["uk", "no-rclone-backend"],
+    "tier": "free"
+  },
+  "koofr": {
+    "rclone_type": "koofr",
+    "display_name": "Koofr",
+    "url": "https://koofr.eu/",
+    "free_gb": 10,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "10 GB, 7-day trash.",
+    "tags": ["eu", "privacy"],
+    "tier": "free"
+  },
+  "onedrive": {
+    "rclone_type": "onedrive",
+    "display_name": "OneDrive",
+    "url": "https://onedrive.live.com/",
+    "free_gb": 5,
+    "max_file": "250 GB",
+    "status": "alive",
+    "note": "5 GB since 2016, not 15 GB.",
+    "tags": ["microsoft", "office"],
+    "tier": "free"
+  },
+  "yandex": {
+    "rclone_type": "yandex",
+    "display_name": "Yandex Disk",
+    "url": "https://disk.yandex.com/",
+    "free_gb": 5,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "Free space changes by region and promotion.",
+    "tags": ["region-dependent"],
+    "tier": "free"
+  },
+  "dropbox": {
+    "rclone_type": "dropbox",
+    "display_name": "Dropbox",
+    "url": "https://www.dropbox.com/",
+    "free_gb": 2,
+    "max_file": "300 MB (free web)",
+    "status": "alive",
+    "note": "2 GB, 3 devices.",
+    "tags": ["sync", "device-limit"],
+    "tier": "free"
+  },
+  "backblaze": {
+    "rclone_type": "b2",
+    "display_name": "Backblaze B2",
+    "url": "https://www.backblaze.com/cloud-storage",
+    "free_gb": 10,
+    "max_file": "5 TB",
+    "status": "alive",
+    "note": "10 GB free, then $6/TB/month. No egress fee.",
+    "tags": ["s3", "s3-compatible", "cheap", "no-egress"],
+    "tier": "freemium",
+    "capabilities": {
+      "checksum": "sha1",
+      "mtime": true,
+      "server_side_copy": true,
+      "max_parallel": 10
+    }
+  },
+  "storj": {
+    "rclone_type": "storj",
+    "display_name": "Storj",
+    "url": "https://www.storj.io/",
+    "free_gb": 25,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "25 GB free trial. Decentralized and encrypted.",
+    "tags": ["decentralized", "s3", "s3-compatible", "encrypted"],
+    "tier": "freemium"
+  },
+  "idrive": {
+    "rclone_type": "s3",
+    "display_name": "IDrive e2",
+    "url": "https://www.idrive.com/",
+    "free_gb": 5,
+    "max_file": "2 GB",
+    "status": "alive",
+    "note": "5 GB free. rclone uses the s3 backend with the IDrive e2 endpoint.",
+    "tags": ["backup", "s3", "s3-compatible"],
+    "tier": "freemium"
+  },
+  "wasabi": {
+    "rclone_type": "s3",
+    "display_name": "Wasabi",
+    "url": "https://wasabi.com/",
+    "free_gb": 0,
+    "max_file": "5 TB",
+    "status": "alive",
+    "note": "No free tier. About $7/TB/month, no egress fee.",
+    "tags": ["s3", "s3-compatible", "no-egress", "paid"],
+    "tier": "paid"
+  },
+  "adrive": {
+    "rclone_type": "webdav",
+    "display_name": "ADrive",
+    "url": "https://www.adrive.com/",
+    "free_gb": 50,
+    "max_file": "2 GB (free)",
+    "status": "verify",
+    "note": "Advertised 50 GB free. Check the current offer before you count it.",
+    "tags": ["webdav"],
+    "tier": "freemium"
+  },
+  "synology": {
+    "rclone_type": "webdav",
+    "display_name": "Synology NAS",
+    "url": "https://www.synology.com/",
+    "free_gb": 0,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "Your own NAS over WebDAV. Space is your disks.",
+    "tags": ["self-hosted", "webdav", "s3-compatible"],
+    "tier": "self-hosted"
+  },
+  "nextcloud": {
+    "rclone_type": "webdav",
+    "display_name": "Nextcloud",
+    "url": "https://nextcloud.com/",
+    "free_gb": 0,
+    "max_file": "no hard cap",
+    "status": "alive",
+    "note": "Self-hosted over WebDAV. Space is your server.",
+    "tags": ["self-hosted", "webdav", "open-source"],
+    "tier": "self-hosted"
+  },
+  "yunpan360": {
+    "rclone_type": "",
+    "display_name": "360 Yunpan",
+    "url": "https://yunpan.360.cn/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "360 Yunpan closed in 2017. The 36 TB claim is gone.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "copy": {
+    "rclone_type": "",
+    "display_name": "Copy",
+    "url": "https://www.copy.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "Copy.com closed in 2016.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "hubic": {
+    "rclone_type": "",
+    "display_name": "Hubic",
+    "url": "https://hubic.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "OVH closed Hubic. The domain no longer serves storage.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "firedrive": {
+    "rclone_type": "",
+    "display_name": "Firedrive",
+    "url": "https://www.firedrive.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "Firedrive shut down.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "surdoc": {
+    "rclone_type": "",
+    "display_name": "SurDoc",
+    "url": "https://www.surdoc.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "No working storage service found.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "shared": {
+    "rclone_type": "",
+    "display_name": "Shared",
+    "url": "https://www.shared.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "Shared.com stopped its storage service.",
+    "tags": ["dead"],
+    "tier": "closed"
+  },
+  "ozibox": {
+    "rclone_type": "",
+    "display_name": "OziBox",
+    "url": "https://ozibox.com/",
+    "free_gb": 0,
+    "max_file": "-",
+    "status": "dead",
+    "note": "No working storage service found.",
+    "tags": ["dead"],
+    "tier": "closed"
+  }
+}
