@@ -443,13 +443,18 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
   were run. `doctor --deep` reached `mega:` in 2.4 s and recorded the
   visit.   `doctor --speed` copied one 256 KiB file up and down through
   MEGA, then deleted it from the member.
-- `verify` found one file that differed between two local test remotes,
-  `--fix --strategy newest` copied the newer copy over the older one, and
-  the next `verify` was clean. `trash put`, `list`, `restore` and `empty`
-  moved a file out of the pool and back.
-- `sync` ran a profile with a `*.jpg` keep filter and a `*.tmp` skip
-  filter: the JPEG landed in the destination and the `.tmp` file did not.
-  A hook ran after it. `install-service --dry-run` printed the
+- `verify` was run on the real pool (MEGA plus the local folder) with
+  three files copied to both members. It found no difference at first,
+  then found one file after the local copy was changed. `--fix --strategy
+  newest` copied the newer copy to MEGA, and the next `verify` was clean.
+  MEGA stores no MD5 hash, so `verify` now compares one hash type that
+  every member has, and falls back to size when they share none.
+- `trash put`, `list`, `restore` and `empty` were run on the real pool.
+  A file left the pool folder, showed in `trash list`, and came back.
+  `trash empty` without `--confirm` only listed what it would delete.
+- `sync` ran on the real pool from a local folder into
+  `cloudpool:RealTest/backup`: both `.jpg` files arrived and the `.tmp`
+  file did not. The hook ran. `install-service --dry-run` printed the
   `schtasks` command but made no task.
 - `config show/set/unset/path` worked, and a `CLOUDPOOL_DEFAULT_POLICY`
   variable overrode the saved file. A test plugin added a policy, and a
@@ -462,8 +467,9 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
 - `providers sync` read a provider JSON from a file URL, saved it and
   merged it into the list (25 providers then). A bad URL exits 1.
 
-Not tested with a real cloud account on this machine: that needs the
-account holder to finish the login once.
+The MEGA account here was logged in once by the account holder with
+`rclone config`. Other providers were not added, because each one needs
+its own login.
 
 ## License
 

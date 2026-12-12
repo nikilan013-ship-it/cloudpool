@@ -1680,24 +1680,39 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     shared = {path: group for path, group in groups.items() if len(group) > 1}
     differ = []
+    by_size = 0
     for path, group in shared.items():
         sizes = {item.get("size") for item in group}
-        times = {item.get("mtime") for item in group}
-        hashes = {tuple(sorted((item.get("hashes") or {}).items())) for item in group}
-        if len(sizes) > 1 or len(times) > 1 or len(hashes) > 1:
+        if len(sizes) > 1:
             differ.append((path, group))
+            continue
+        common = set.intersection(*(set((item.get("hashes") or {})) for item in group))
+        if common:
+            # Compare one hash type that every member has. MEGA has no MD5,
+            # so comparing whole hash sets gives false differences.
+            kind = sorted(common)[0]
+            values = {(item["hashes"].get(kind) or "") for item in group}
+            if len(values) > 1:
+                differ.append((path, group))
+            continue
+        # No hash is common to all members. Size is all we can trust.
+        by_size += 1
 
     print()
     print(f"{len(shared)} file(s) sit on more than one member.")
+    if by_size:
+        print(f"{by_size} of them share no hash, so size only was compared.")
     if not differ:
-        print("All shared files have the same size, time and hash.")
+        print("All shared files match on size and on any hash the members share.")
         return 0
 
     print(f"{len(differ)} of them differ:")
     for path, group in differ[: args.max_files]:
         print(f"  {path}")
         for item in group:
-            print(f"    {item['member']:<16}{human(item.get('size') or 0):>10}  {item.get('mtime')}")
+            kinds = ",".join(sorted((item.get("hashes") or {}))) or "no hash"
+            print(f"    {item['member']:<16}{human(item.get('size') or 0):>10}  "
+                  f"{item.get('mtime')}  {kinds}")
     if len(differ) > args.max_files:
         print(f"  ... and {len(differ) - args.max_files} more. Use --max-files to show more.")
 
