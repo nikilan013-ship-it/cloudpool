@@ -377,6 +377,24 @@ python cloudpool.py stats --json
 `migrate` reads the `upstreams` line of the union, adds each remote, and
 sets the local folder if an upstream is a folder.
 
+## A dashboard on your desktop
+
+There is a local page that shows the pool. It needs no account and no
+internet.
+
+```bash
+python cloudpool_dashboard.py
+```
+
+It prints a link like `http://127.0.0.1:8765/` and opens your browser.
+The page shows the free space in the pool, each member, the policy and
+the health checks. Three buttons rebuild the pool, check copies and
+measure the free space again. The page listens on this PC only.
+
+`CloudPool.bat` starts it with one double-click. On Windows, the
+shortcut `CloudPool` on your Desktop runs that file. Close the black
+window to stop the page.
+
 ## Update the provider list from a URL
 
 ```bash
