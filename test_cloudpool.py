@@ -10,6 +10,7 @@ CLOUDPOOL_HOME to a temporary folder.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -147,6 +148,17 @@ class ErasureCodingTests(unittest.TestCase):
         data = os.urandom(2000)
         folder = self.split(data)
         for index in (0, 3):
+            (folder / f"data.bin.shard{index}").unlink()
+        self.assertEqual(self.join(folder), 0)
+        self.assertEqual((self.temp / "back.bin").read_bytes(), data)
+
+    def test_round_trip_across_many_blocks(self):
+        data = os.urandom(cloudpool.EC_BLOCK * 3 + 12345)
+        folder = self.split(data)
+        manifest = json.loads((folder / "data.bin.ec.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["blocks"], 4)
+        self.assertEqual(manifest["shard_size"], 4 * manifest["part_size"])
+        for index in (1, 4):
             (folder / f"data.bin.shard{index}").unlink()
         self.assertEqual(self.join(folder), 0)
         self.assertEqual((self.temp / "back.bin").read_bytes(), data)

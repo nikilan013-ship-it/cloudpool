@@ -2362,6 +2362,9 @@ def cmd_ec(args: argparse.Namespace) -> int:
     return 2
 
 
+EC_BLOCK = 1 << 20  # data bytes per block, so memory stays small
+
+
 def ec_split(args: argparse.Namespace) -> int:
     source = Path(args.file).expanduser()
     if not source.is_file():
@@ -2371,25 +2374,39 @@ def ec_split(args: argparse.Namespace) -> int:
     if k < 1 or n <= k:
         print("error: need 1 <= k < n. Example: --k 3 --n 5", file=sys.stderr)
         return 2
-    data = source.read_bytes()
-    shard_size = max(1, -(-len(data) // k))
-    padded = data + bytes(shard_size * k - len(data))
-    pieces = [padded[i * shard_size:(i + 1) * shard_size] for i in range(k)]
+    size = source.stat().st_size
+    # One block of data is cut into k parts of the same size, so the
+    # block is part_size * k bytes, a little over EC_BLOCK.
+    part_size = max(1, -(-min(EC_BLOCK, size) // k))
+    block = part_size * k
+    blocks = max(1, -(-size // block))
+    shard_size = blocks * part_size
     folder = Path(args.dest).expanduser() if args.dest else source.parent
     folder.mkdir(parents=True, exist_ok=True)
     generator = ec_generator(k, n)
-    for index in range(n):
-        blob = bytes(shard_size)
-        for part, factor in zip(pieces, generator[index]):
-            blob = xor_bytes(blob, scale_bytes(part, factor))
-        (folder / f"{source.name}.shard{index}").write_bytes(blob)
+    writers = [(folder / f"{source.name}.shard{index}").open("wb") for index in range(n)]
+    try:
+        with source.open("rb") as handle:
+            for _ in range(blocks):
+                data = handle.read(block)
+                data += bytes(block - len(data))
+                pieces = [data[i * part_size:(i + 1) * part_size] for i in range(k)]
+                for index, row in enumerate(generator):
+                    blob = bytes(part_size)
+                    for part, factor in zip(pieces, row):
+                        blob = xor_bytes(blob, scale_bytes(part, factor))
+                    writers[index].write(blob)
+    finally:
+        for writer in writers:
+            writer.close()
     manifest = folder / f"{source.name}.ec.json"
     manifest.write_text(
-        json.dumps({"file": source.name, "size": len(data), "k": k, "n": n,
-                    "shard_size": shard_size}, indent=2) + "\n",
+        json.dumps({"file": source.name, "size": size, "k": k, "n": n,
+                    "block_size": block, "part_size": part_size,
+                    "blocks": blocks, "shard_size": shard_size}, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"Split {source.name} ({human(len(data))}) into {n} shards of {human(shard_size)}.")
+    print(f"Split {source.name} ({human(size)}) into {n} shards of {human(shard_size)}.")
     print(f"Any {k} of them can rebuild the file. Full set is in {folder}")
     print(f"Manifest: {manifest.name}")
     print("Put each shard on a different member, or use `sync` with a profile.")
@@ -2414,19 +2431,27 @@ def ec_join(args: argparse.Namespace) -> int:
     size = int(manifest.get("size") or 0)
     k = int(manifest.get("k") or args.k)
     n = int(manifest.get("n") or args.n)
-    shard_size = int(manifest.get("shard_size") or 0)
+    # Older manifests hold one part per shard and have only shard_size.
+    blocks = int(manifest.get("blocks") or 1)
+    part_size = int(manifest.get("part_size") or manifest.get("shard_size") or 0)
+    shard_size = int(manifest.get("shard_size") or part_size * blocks)
+    if part_size <= 0 or blocks < 1:
+        print("error: the manifest has no shard size.", file=sys.stderr)
+        return 2
 
     available = []
     for index in range(n):
         path = folder / f"{name}.shard{index}"
         if path.is_file():
-            available.append((index, path.read_bytes()))
+            available.append((index, path))
     if len(available) < k:
         print(f"error: only {len(available)} shard(s) here, and {k} are needed.", file=sys.stderr)
         return 1
     chosen = available[:k]
-    if any(len(blob) != shard_size for _, blob in chosen):
-        print("error: a shard has the wrong size. Check that the files match the manifest.", file=sys.stderr)
+    wrong = [path.name for _, path in chosen if path.stat().st_size != shard_size]
+    if wrong:
+        print(f"error: {', '.join(wrong)} has the wrong size. "
+              "Check that the files match the manifest.", file=sys.stderr)
         return 1
 
     generator = ec_generator(k, n)
@@ -2438,18 +2463,33 @@ def ec_join(args: argparse.Namespace) -> int:
         return 1
 
     # shards = generator * parts, so parts = inverse * shards.
-    rebuilt = [bytes(shard_size) for _ in range(k)]
-    for column in range(k):
-        total = bytes(shard_size)
-        for position, (_, blob) in enumerate(chosen):
-            factor = inverse[column][position]
-            if factor == 0:
-                continue
-            total = xor_bytes(total, scale_bytes(blob, factor))
-        rebuilt[column] = total
-
+    # Each block is read, rebuilt and written on its own, so the memory
+    # stays near (k + n) * part_size, not the size of the file.
     output = Path(args.output).expanduser() if args.output else folder / f"{name}.rebuilt"
-    output.write_bytes(b"".join(rebuilt)[:size])
+    handles = [path.open("rb") for _, path in chosen]
+    written = 0
+    try:
+        with output.open("wb") as out:
+            for _ in range(blocks):
+                blobs = [handle.read(part_size) for handle in handles]
+                rebuilt = []
+                for column in range(k):
+                    total = bytes(part_size)
+                    for position, blob in enumerate(blobs):
+                        factor = inverse[column][position]
+                        if factor:
+                            total = xor_bytes(total, scale_bytes(blob, factor))
+                    rebuilt.append(total)
+                chunk = b"".join(rebuilt)
+                if size:
+                    chunk = chunk[: max(0, size - written)]
+                out.write(chunk)
+                written += len(chunk)
+                if size and written >= size:
+                    break
+    finally:
+        for handle in handles:
+            handle.close()
     print(f"Used {len(chosen)} of {n} shard(s) to rebuild {name}.")
     print(f"Wrote {output} ({human(size)})")
     print("Compare it with the original before you trust it.")
