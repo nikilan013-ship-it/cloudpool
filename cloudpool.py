@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib.util
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -448,6 +450,15 @@ def cmd_remove(args: argparse.Namespace) -> int:
 def cmd_members(args: argparse.Namespace) -> int:
     state = load_state()
     configured = set(remote_names())
+    if getattr(args, "json", False):
+        rows = [
+            {"member": member, "remote": f"{member}:", "ready": member in configured}
+            for member in state["members"]
+        ]
+        if state["local"]:
+            rows.append({"member": "(local)", "path": state["local"], "ready": True})
+        print(json.dumps(rows, indent=2))
+        return 0
     if not state["members"] and not state["local"]:
         print("The pool is empty. Add one:  python cloudpool.py add mega")
         return 0
@@ -494,7 +505,7 @@ def cmd_pool(args: argparse.Namespace) -> int:
         print("Nothing to pool. Add a member first:  python cloudpool.py add mega")
         return 2
 
-    config = load_pool_config(getattr(args, "config", None))
+    config = {**load_pool_config(getattr(args, "config", None)), **load_config()}
     policy = args.policy or config.get("default_policy") or "epmfs"
     if args.mirror:
         policy = "all"
@@ -581,20 +592,19 @@ def cmd_stats(args: argparse.Namespace) -> int:
     totals = {"total": 0, "used": 0, "free": 0}
     measured = 0
     unknown = []
+    rows = []
 
-    print(f"{'MEMBER':<14}{'TOTAL':>12}{'USED':>12}{'FREE':>12}  NOTE")
-    print("-" * 76)
     for member in state["members"]:
         proc = run_rclone(["about", f"{member}:", "--json"])
         if proc.returncode != 0:
             unknown.append(member)
-            print(f"{member:<14}{'-':>12}{'-':>12}{'-':>12}  about not supported or login expired")
+            rows.append({"member": member, "note": "about not supported or login expired"})
             continue
         try:
             data = json.loads(proc.stdout or "{}")
         except json.JSONDecodeError:
             unknown.append(member)
-            print(f"{member:<14}{'-':>12}{'-':>12}{'-':>12}  unreadable reply")
+            rows.append({"member": member, "note": "unreadable reply"})
             continue
         total = int(data.get("total") or 0)
         used = int(data.get("used") or 0)
@@ -602,23 +612,43 @@ def cmd_stats(args: argparse.Namespace) -> int:
         measured += 1
         for key, value in (("total", total), ("used", used), ("free", free)):
             totals[key] += value
-        print(f"{member:<14}{human(total):>12}{human(used):>12}{human(free):>12}  ok")
+        rows.append({"member": member, "total": total, "used": used, "free": free, "note": "ok"})
 
     if state["local"]:
         try:
             usage = shutil.disk_usage(state["local"])
         except OSError:
             unknown.append("(local)")
-            print(f"{'(local)':<14}{'-':>12}{'-':>12}{'-':>12}  folder is missing")
+            rows.append({"member": "(local)", "note": "folder is missing"})
         else:
             measured += 1
             totals["total"] += usage.total
             totals["used"] += usage.used
             totals["free"] += usage.free
-            print(
-                f"{'(local)':<14}{human(usage.total):>12}{human(usage.used):>12}"
-                f"{human(usage.free):>12}  ok"
+            rows.append(
+                {
+                    "member": "(local)",
+                    "total": usage.total,
+                    "used": usage.used,
+                    "free": usage.free,
+                    "note": "ok",
+                }
             )
+
+    if getattr(args, "json", False):
+        print(json.dumps({"members": rows, "pooled": totals, "measured": measured}, indent=2))
+        return 0
+
+    print(f"{'MEMBER':<14}{'TOTAL':>12}{'USED':>12}{'FREE':>12}  NOTE")
+    print("-" * 76)
+    for row in rows:
+        if "total" not in row:
+            print(f"{row['member']:<14}{'-':>12}{'-':>12}{'-':>12}  {row['note']}")
+            continue
+        print(
+            f"{row['member']:<14}{human(row['total']):>12}"
+            f"{human(row['used']):>12}{human(row['free']):>12}  {row['note']}"
+        )
 
     print("-" * 76)
     print(f"{'POOLED':<14}{human(totals['total']):>12}{human(totals['used']):>12}{human(totals['free']):>12}")
@@ -651,7 +681,12 @@ def cmd_mount(args: argparse.Namespace) -> int:
         print("The pool is empty. Add one:  python cloudpool.py add mega")
         return 2
 
-    pool_name = args.pool or "default"
+    settings = load_config()
+    args.cache_size = args.cache_size or settings.get("cache_size") or "10G"
+    args.cache_mode = args.cache_mode or settings.get("cache_mode") or "writes"
+    args.bwlimit_up = args.bwlimit_up or settings.get("bwlimit_up")
+    args.bwlimit_down = args.bwlimit_down or settings.get("bwlimit_down")
+    pool_name = args.pool or settings.get("pool") or "default"
     saved = (state.get("pools") or {}).get(pool_name) or {}
     remote = saved.get("remote") or pool_remote(pool_name)
     if remote not in set(remote_names()):
@@ -829,6 +864,7 @@ def cmd_providers(args: argparse.Namespace) -> int:
         "search": providers_search,
         "export": providers_export,
         "import": providers_import,
+        "sync": providers_sync,
     }.get(action)
     if handler is None:
         print(f"error: unknown action '{action}'.", file=sys.stderr)
@@ -997,6 +1033,129 @@ def providers_import(args: argparse.Namespace) -> int:
     return 0
 
 
+# ----------------------------------------------------------------- config
+
+# Precedence, low to high:
+#   built-in defaults, ./cloudpool.json, ~/.cloudpool/config.json,
+#   CLOUDPOOL_<KEY> environment variables, command line flags.
+
+CONFIG_KEYS = (
+    "default_policy",
+    "min_free",
+    "cache_size",
+    "cache_mode",
+    "bwlimit_up",
+    "bwlimit_down",
+    "pool",
+    "registry_url",
+)
+
+
+def config_path() -> Path:
+    return state_dir() / "config.json"
+
+
+def load_config() -> dict:
+    data: dict = {}
+    for path in (ROOT / "cloudpool.json", config_path()):
+        if path.is_file():
+            data.update(_read_json(path))
+    for key in CONFIG_KEYS:
+        value = os.environ.get("CLOUDPOOL_" + key.upper())
+        if value:
+            data[key] = value
+    return data
+
+
+def config_sources() -> list[tuple[str, dict]]:
+    sources = []
+    for label, path in (
+        ("script folder", ROOT / "cloudpool.json"),
+        ("user", config_path()),
+    ):
+        if path.is_file():
+            sources.append((f"{label} ({path})", _read_json(path)))
+    env = {key: os.environ["CLOUDPOOL_" + key.upper()] for key in CONFIG_KEYS
+           if os.environ.get("CLOUDPOOL_" + key.upper())}
+    if env:
+        sources.append(("environment", env))
+    return sources
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    action = args.action or "show"
+
+    if action == "path":
+        print(f"user config:    {config_path()}")
+        print(f"script folder:  {ROOT / 'cloudpool.json'}")
+        return 0
+
+    if action == "set":
+        if not args.key or args.value is None:
+            print("error: config set needs a key and a value.", file=sys.stderr)
+            print("Keys: " + ", ".join(CONFIG_KEYS), file=sys.stderr)
+            return 2
+        if args.key not in CONFIG_KEYS:
+            print(f"error: unknown key '{args.key}'.", file=sys.stderr)
+            print("Keys: " + ", ".join(CONFIG_KEYS), file=sys.stderr)
+            return 2
+        path = save_config_value(args.key, args.value)
+        print(f"Saved {args.key} = {args.value} in {path}")
+        return 0
+
+    if action == "unset":
+        data = _read_json(config_path()) if config_path().exists() else {}
+        if args.key not in data:
+            print(f"'{args.key}' is not in the user config.")
+            return 0
+        data.pop(args.key)
+        config_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        print(f"Removed {args.key} from {config_path()}")
+        return 0
+
+    merged = load_config()
+    print(f"{'KEY':<16}{'VALUE':<28}FROM")
+    print("-" * 70)
+    sources = config_sources()
+    for key in CONFIG_KEYS:
+        value = merged.get(key, "-")
+        origin = "default"
+        for label, data in reversed(sources):
+            if key in data:
+                origin = label
+                break
+        print(f"{key:<16}{str(value)[:27]:<28}{origin}")
+    print("-" * 70)
+    print("Set one with:  python cloudpool.py config set default_policy cost_aware")
+    return 0
+
+
+# ---------------------------------------------------------------- plugins
+
+
+def load_plugins() -> list[tuple[str, str]]:
+    """Add POLICIES from every file in ~/.cloudpool/plugins/*.py."""
+    folder = state_dir() / "plugins"
+    added: list[tuple[str, str]] = []
+    if not folder.is_dir():
+        return added
+    for path in sorted(folder.glob("*.py")):
+        spec = importlib.util.spec_from_file_location(f"cloudpool_plugin_{path.stem}", path)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:  # a bad plugin must not stop the tool
+            print(f"warning: plugin {path.name} failed to load: {exc}", file=sys.stderr)
+            continue
+        for name, info in (getattr(module, "POLICIES", {}) or {}).items():
+            if isinstance(info, dict) and info.get("create_policy"):
+                POLICIES[name] = {**info, "plugin": path.name}
+                added.append((name, path.name))
+    return added
+
+
 # ---------------------------------------------------------------- policies
 
 # Each policy picks two things: which members join the pool, and what rclone
@@ -1138,8 +1297,10 @@ def cmd_policies(args: argparse.Namespace) -> int:
     print(f"{'POLICY':<12}{'RCLONE CREATE POLICY':<21}WHAT A NEW FILE DOES")
     print("-" * 92)
     for name, info in POLICIES.items():
-        print(f"{name:<12}{info['create_policy']:<21}{info['reads']}")
+        mark = "  (plugin)" if info.get("plugin") else ""
+        print(f"{name:<12}{info['create_policy']:<21}{info['reads']}{mark}")
     print("-" * 92)
+    print(f"Plugin folder: {state_dir() / 'plugins'}  (each *.py may set POLICIES)")
     print("Use one with:  python cloudpool.py pool --policy cost_aware")
     print("Per-folder policies are not possible: rclone applies one policy to the")
     print("whole union. Make a second pool instead:  pool --pool-name archive")
@@ -1874,6 +2035,410 @@ def cmd_service(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------- setup tools
+
+
+def save_config_value(key: str, value) -> Path:
+    data = _read_json(config_path()) if config_path().exists() else {}
+    data[key] = value
+    state_dir().mkdir(parents=True, exist_ok=True)
+    config_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return config_path()
+
+
+def ask(prompt: str, default: str) -> str:
+    try:
+        answer = input(prompt)
+    except EOFError:
+        return default
+    return answer.strip() or default
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    print("cloudpool setup wizard")
+    print("=" * 56)
+    choices = [
+        service for service in SERVICE_INDEX.values()
+        if service.get("status") == "alive" and service.get("rclone_type")
+    ]
+    print("Step 1/4: which providers do you have an account with?")
+    for index, service in enumerate(choices, 1):
+        free = f"{service.get('free_gb') or 0} GB"
+        print(f"  {index:>2}. {service['id']:<12}{free:>7}  {str(service.get('note', ''))[:44]}")
+    raw = ask("Numbers, comma separated (empty = skip): ", "")
+    picks = []
+    for part in raw.replace(" ", "").split(","):
+        if part.isdigit() and 1 <= int(part) <= len(choices):
+            picks.append(choices[int(part) - 1]["id"])
+
+    state = load_state()
+    for pid in picks:
+        if pid not in state["members"]:
+            state["members"].append(pid)
+    if picks:
+        save_state(state)
+        print("Added: " + ", ".join(picks))
+
+    print()
+    print("Step 2/4: what should a new file do?")
+    names = list(POLICIES)
+    for index, name in enumerate(names, 1):
+        print(f"  {index}. {name:<12}{POLICIES[name]['reads'][:48]}")
+    choice = ask(f"Number 1-{len(names)} [1]: ", "1")
+    policy = names[int(choice) - 1] if choice.isdigit() and 1 <= int(choice) <= len(names) else names[0]
+    save_config_value("default_policy", policy)
+    print(f"Policy saved: {policy}")
+
+    print()
+    print("Step 3/4: where should the drive appear?")
+    default_target = "X:" if platform.system() == "Windows" else str(Path.home() / "CloudPool")
+    target = ask(f"Target [{default_target}]: ", default_target)
+
+    print()
+    print("Step 4/4: logins")
+    if picks:
+        approve = ask("Approve the logins now? [y/N]: ", "n")
+        if approve.lower().startswith("y") and rclone():
+            existing = set(remote_names())
+            for pid in picks:
+                if pid in existing:
+                    print(f"{pid}: already configured")
+                    continue
+                rtype = (SERVICE_INDEX.get(pid) or {}).get("rclone_type")
+                print(f"{pid}: rclone config create {pid} {rtype}")
+                subprocess.run([rclone(), "config", "create", pid, rtype])
+    else:
+        print("No provider chosen, so there is nothing to log in to.")
+
+    print()
+    print("=" * 56)
+    print("Next steps:")
+    print("  python cloudpool.py members")
+    print("  python cloudpool.py pool")
+    print(f"  python cloudpool.py mount --target {target}")
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    name = args.name
+    proc = run_rclone(["config", "show", name])
+    if proc.returncode != 0:
+        print(f"error: rclone has no remote '{name}'.", file=sys.stderr)
+        return 2
+    upstreams = ""
+    for line in (proc.stdout or "").splitlines():
+        if line.strip().startswith("upstreams"):
+            upstreams = line.split("=", 1)[-1].strip()
+            break
+    if not upstreams:
+        print(f"error: '{name}' has no upstreams setting, so it is not a union.", file=sys.stderr)
+        return 2
+    try:
+        parts = shlex.split(upstreams)
+    except ValueError:
+        parts = upstreams.split()
+
+    state = load_state()
+    added, skipped = [], []
+    for part in parts:
+        if part.endswith(":") and len(part) > 1:
+            remote = part[:-1]
+            info = run_rclone(["config", "show", remote])
+            rtype = ""
+            for line in (info.stdout or "").splitlines():
+                if line.strip().startswith("type"):
+                    rtype = line.split("=", 1)[-1].strip()
+                    break
+            provider = next(
+                (pid for pid, entry in SERVICE_INDEX.items()
+                 if entry.get("rclone_type") == rtype and entry.get("status") != "dead"),
+                None,
+            )
+            if remote not in state["members"]:
+                state["members"].append(remote)
+            added.append(f"{remote} ({rtype or 'unknown type'}"
+                         + (f" as {provider}" if provider else "") + ")")
+        else:
+            path = Path(os.path.expanduser(part))
+            if path.is_dir():
+                state["local"] = str(path)
+                added.append(f"local folder {path}")
+            else:
+                skipped.append(part)
+
+    save_state(state)
+    print(f"Read '{name}' with {len(parts)} upstream(s).")
+    for line in added:
+        print(f"  added {line}")
+    for line in skipped:
+        print(f"  skipped {line} (not a remote and not a folder)")
+    print()
+    print("Next:")
+    print("  python cloudpool.py members")
+    print("  python cloudpool.py pool")
+    return 0
+
+
+COMMAND_NAMES = [
+    "sync", "install-service", "service", "config", "providers", "services",
+    "add", "remove", "members", "local", "pool", "policies", "verify", "trash",
+    "stats", "mount", "doctor", "quota", "bonus", "init", "migrate", "completion",
+]
+
+
+def cmd_completion(args: argparse.Namespace) -> int:
+    shell = args.shell
+    program = args.program or "cloudpool"
+    words = " ".join(COMMAND_NAMES)
+    if shell == "bash":
+        print(f'complete -W "{words}" {program}')
+    elif shell == "zsh":
+        print(f"#compdef {program}")
+        print(f"_arguments '1:command:({words})'")
+    elif shell == "fish":
+        for name in COMMAND_NAMES:
+            print(f"complete -c {program} -f -a {name}")
+    elif shell == "powershell":
+        print(f"Register-ArgumentCompleter -Native -CommandName {program} -ScriptBlock {{")
+        print("    param($wordToComplete, $commandAst, $cursorPosition)")
+        print(f"    '{words}'.Split(' ') | Where-Object {{ $_ -like \"$wordToComplete*\" }} |")
+        print("        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }")
+        print("}")
+    else:
+        print(f"error: '{shell}' is not supported.", file=sys.stderr)
+        return 2
+    return 0
+
+
+# ------------------------------------------------------------ ec + registry
+
+
+def providers_sync(args: argparse.Namespace) -> int:
+    url = args.url or load_config().get("registry_url")
+    if not url:
+        print("error: give --url, or save one first:", file=sys.stderr)
+        print("  python cloudpool.py config set registry_url https://example.com/providers.json", file=sys.stderr)
+        return 2
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=30) as reply:
+            raw = reply.read().decode("utf-8", "replace")
+    except Exception as exc:  # network and TLS errors are all the same to the user
+        print(f"error: cannot download {url}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"error: {url} is not JSON: {exc}", file=sys.stderr)
+        return 1
+    entries = {pid: entry for pid, entry in _entries(data)}
+    if not entries:
+        print(f"error: no providers in {url}.", file=sys.stderr)
+        return 1
+    folder = custom_provider_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "registry.json"
+    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    new = [pid for pid in entries if pid not in SERVICE_INDEX]
+    known = [pid for pid in entries if pid in SERVICE_INDEX]
+    print(f"Downloaded {len(entries)} provider(s) from {url}")
+    print(f"  new: {len(new)}" + (f" ({', '.join(new[:8])})" if new else ""))
+    print(f"  already known: {len(known)}")
+    print(f"Saved to: {target}")
+    print("Run `python cloudpool.py providers validate` to check the new entries.")
+    return 0
+
+
+def _build_gf() -> tuple[list[int], list[int]]:
+    """Galois field tables for GF(256) with the 0x11d polynomial."""
+    exp = [0] * 512
+    log = [0] * 256
+    value = 1
+    for index in range(255):
+        exp[index] = value
+        log[value] = index
+        value <<= 1
+        if value & 0x100:
+            value ^= 0x11D
+    for index in range(255, 512):
+        exp[index] = exp[index - 255]
+    return exp, log
+
+
+GF_EXP, GF_LOG = _build_gf()
+
+
+def gf_mul(left: int, right: int) -> int:
+    if left == 0 or right == 0:
+        return 0
+    return GF_EXP[GF_LOG[left] + GF_LOG[right]]
+
+
+def gf_inv(value: int) -> int:
+    return GF_EXP[255 - GF_LOG[value]]
+
+
+def gf_matrix_inverse(matrix: list[list[int]]) -> list[list[int]]:
+    size = len(matrix)
+    work = [row[:] + [1 if i == j else 0 for j in range(size)] for i, row in enumerate(matrix)]
+    for column in range(size):
+        pivot = next((row for row in range(column, size) if work[row][column]), None)
+        if pivot is None:
+            raise ValueError("shards do not add up to a solvable set")
+        work[column], work[pivot] = work[pivot], work[column]
+        scale = gf_inv(work[column][column])
+        work[column] = [gf_mul(value, scale) for value in work[column]]
+        for row in range(size):
+            if row != column and work[row][column]:
+                factor = work[row][column]
+                work[row] = [a ^ gf_mul(factor, b) for a, b in zip(work[row], work[column])]
+    return [row[size:] for row in work]
+
+
+def vander_row(index: int, parts: int) -> list[int]:
+    return [GF_EXP[(index * power) % 255] if power else 1 for power in range(parts)]
+
+
+def gf_row_times_matrix(row: list[int], matrix: list[list[int]]) -> list[int]:
+    size = len(row)
+    result = []
+    for column in range(size):
+        total = 0
+        for index in range(size):
+            total ^= gf_mul(row[index], matrix[index][column])
+        result.append(total)
+    return result
+
+
+def ec_generator(k: int, n: int) -> list[list[int]]:
+    """Rows whose first k entries are the identity, so shard j holds part j.
+
+    Vandermonde rows scaled by the inverse of its top block: the matrix stays
+    MDS, so any k of the n rows can still be inverted.
+    """
+    base = [vander_row(index, k) for index in range(n)]
+    top_inverse = gf_matrix_inverse(base[:k])
+    return [gf_row_times_matrix(row, top_inverse) for row in base]
+
+
+def scale_bytes(data: bytes, factor: int) -> bytes:
+    if factor == 0:
+        return bytes(len(data))
+    if factor == 1:
+        return data
+    table = bytes(gf_mul(factor, value) for value in range(256))
+    return data.translate(table)
+
+
+def xor_bytes(left: bytes, right: bytes) -> bytes:
+    return (int.from_bytes(left, "big") ^ int.from_bytes(right, "big")).to_bytes(len(left), "big")
+
+
+def cmd_ec(args: argparse.Namespace) -> int:
+    action = args.action or "split"
+    if action == "split":
+        return ec_split(args)
+    if action == "join":
+        return ec_join(args)
+    print(f"error: unknown action '{action}'.", file=sys.stderr)
+    return 2
+
+
+def ec_split(args: argparse.Namespace) -> int:
+    source = Path(args.file).expanduser()
+    if not source.is_file():
+        print(f"error: '{source}' is not a file.", file=sys.stderr)
+        return 2
+    k, n = args.k, args.n
+    if k < 1 or n <= k:
+        print("error: need 1 <= k < n. Example: --k 3 --n 5", file=sys.stderr)
+        return 2
+    data = source.read_bytes()
+    shard_size = max(1, -(-len(data) // k))
+    padded = data + bytes(shard_size * k - len(data))
+    pieces = [padded[i * shard_size:(i + 1) * shard_size] for i in range(k)]
+    folder = Path(args.dest).expanduser() if args.dest else source.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    generator = ec_generator(k, n)
+    for index in range(n):
+        blob = bytes(shard_size)
+        for part, factor in zip(pieces, generator[index]):
+            blob = xor_bytes(blob, scale_bytes(part, factor))
+        (folder / f"{source.name}.shard{index}").write_bytes(blob)
+    manifest = folder / f"{source.name}.ec.json"
+    manifest.write_text(
+        json.dumps({"file": source.name, "size": len(data), "k": k, "n": n,
+                    "shard_size": shard_size}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Split {source.name} ({human(len(data))}) into {n} shards of {human(shard_size)}.")
+    print(f"Any {k} of them can rebuild the file. Full set is in {folder}")
+    print(f"Manifest: {manifest.name}")
+    print("Put each shard on a different member, or use `sync` with a profile.")
+    return 0
+
+
+def ec_join(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser()
+    manifest_path = folder / args.manifest if args.manifest else None
+    if manifest_path is None:
+        found = sorted(folder.glob("*.ec.json"))
+        if not found:
+            print(f"error: no *.ec.json manifest in {folder}", file=sys.stderr)
+            return 2
+        manifest_path = found[0]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error: cannot read {manifest_path}: {exc}", file=sys.stderr)
+        return 2
+    name = manifest.get("file") or "rebuilt.bin"
+    size = int(manifest.get("size") or 0)
+    k = int(manifest.get("k") or args.k)
+    n = int(manifest.get("n") or args.n)
+    shard_size = int(manifest.get("shard_size") or 0)
+
+    available = []
+    for index in range(n):
+        path = folder / f"{name}.shard{index}"
+        if path.is_file():
+            available.append((index, path.read_bytes()))
+    if len(available) < k:
+        print(f"error: only {len(available)} shard(s) here, and {k} are needed.", file=sys.stderr)
+        return 1
+    chosen = available[:k]
+    if any(len(blob) != shard_size for _, blob in chosen):
+        print("error: a shard has the wrong size. Check that the files match the manifest.", file=sys.stderr)
+        return 1
+
+    generator = ec_generator(k, n)
+    matrix = [generator[index] for index, _ in chosen]
+    try:
+        inverse = gf_matrix_inverse(matrix)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    # shards = generator * parts, so parts = inverse * shards.
+    rebuilt = [bytes(shard_size) for _ in range(k)]
+    for column in range(k):
+        total = bytes(shard_size)
+        for position, (_, blob) in enumerate(chosen):
+            factor = inverse[column][position]
+            if factor == 0:
+                continue
+            total = xor_bytes(total, scale_bytes(blob, factor))
+        rebuilt[column] = total
+
+    output = Path(args.output).expanduser() if args.output else folder / f"{name}.rebuilt"
+    output.write_bytes(b"".join(rebuilt)[:size])
+    print(f"Used {len(chosen)} of {n} shard(s) to rebuild {name}.")
+    print(f"Wrote {output} ({human(size)})")
+    print("Compare it with the original before you trust it.")
+    return 0
+
+
 # ----------------------------------------------------------------- entry
 
 
@@ -1914,6 +2479,50 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--name", required=True)
     q.set_defaults(func=cmd_service)
 
+    p = sub.add_parser("ec", help="split a file into shards that survive lost members")
+    p.set_defaults(func=cmd_ec, action=None)
+    esub = p.add_subparsers(dest="action")
+    q = esub.add_parser("split", help="make k data shards and n-k parity shards")
+    q.add_argument("file")
+    q.add_argument("--k", type=int, default=3, help="shards needed to rebuild (default 3)")
+    q.add_argument("--n", type=int, default=5, help="shards in total (default 5)")
+    q.add_argument("--dest", help="folder for the shards (default: beside the file)")
+    q.set_defaults(func=cmd_ec)
+    q = esub.add_parser("join", help="rebuild the file from any k shards")
+    q.add_argument("folder")
+    q.add_argument("--manifest", help="name of the .ec.json file")
+    q.add_argument("--k", type=int, default=3)
+    q.add_argument("--n", type=int, default=5)
+    q.add_argument("--output", help="where to write the rebuilt file")
+    q.set_defaults(func=cmd_ec)
+
+    p = sub.add_parser("init", help="set up the pool with questions")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("migrate", help="copy members out of an rclone union")
+    p.add_argument("name", help="name of the existing rclone union remote")
+    p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("completion", help="print a shell completion script")
+    p.add_argument("shell", choices=["bash", "zsh", "fish", "powershell"])
+    p.add_argument("--program", help="command name to complete (default cloudpool)")
+    p.set_defaults(func=cmd_completion)
+
+    p = sub.add_parser("config", help="show or set the saved settings")
+    p.set_defaults(func=cmd_config, action=None, key=None, value=None)
+    csub = p.add_subparsers(dest="action")
+    q = csub.add_parser("show", help="show every setting and where it comes from")
+    q.set_defaults(func=cmd_config, key=None, value=None)
+    q = csub.add_parser("set", help="save one setting")
+    q.add_argument("key")
+    q.add_argument("value")
+    q.set_defaults(func=cmd_config)
+    q = csub.add_parser("unset", help="remove one setting")
+    q.add_argument("key")
+    q.set_defaults(func=cmd_config, value=None)
+    q = csub.add_parser("path", help="show where the files live")
+    q.set_defaults(func=cmd_config, key=None, value=None)
+
     p = sub.add_parser("providers", help="inspect and edit the provider registry")
     p.set_defaults(func=cmd_providers)
     psub = p.add_subparsers(dest="action")
@@ -1949,6 +2558,9 @@ def build_parser() -> argparse.ArgumentParser:
     q = psub.add_parser("import", help="read providers from a JSON file")
     q.add_argument("path")
     q.set_defaults(func=cmd_providers)
+    q = psub.add_parser("sync", help="download a provider list from a URL")
+    q.add_argument("--url", help="where the JSON list lives")
+    q.set_defaults(func=providers_sync)
 
     p = sub.add_parser("services", help="list free tiers and whether they still exist")
     p.add_argument("--notes", action="store_true", help="show the catch for each provider")
@@ -1964,6 +2576,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_remove)
 
     p = sub.add_parser("members", help="show the pool list and its state")
+    p.add_argument("--json", action="store_true", help="print the list as JSON")
     p.set_defaults(func=cmd_members)
 
     p = sub.add_parser("local", help="add a local folder to the pool")
@@ -2018,15 +2631,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stats", help="measure real free space per member and pooled")
     p.add_argument("--cost", action="store_true", help="add the paid-price table")
+    p.add_argument("--json", action="store_true", help="print the numbers as JSON")
     p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("mount", help="mount the pool as a disk")
     p.add_argument("--target", help="drive letter on Windows, mount path elsewhere")
     p.add_argument("--pool", help="which pool to mount (default: default)")
-    p.add_argument("--cache-size", default="10G", help="local write cache size (default 10G)")
+    p.add_argument("--cache-size", help="local write cache size (default 10G)")
     p.add_argument(
         "--cache-mode",
-        default="writes",
         choices=["off", "minimal", "writes", "full"],
         help="rclone VFS cache mode (default writes)",
     )
@@ -2077,6 +2690,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     PROVIDERS, REGISTRY_SOURCE = load_providers(getattr(args, "providers_file", None))
+    load_plugins()
     SERVICE_INDEX = {pid: {**entry, "id": pid} for pid, entry in PROVIDERS.items()}
     return args.func(args)
 
