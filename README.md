@@ -157,6 +157,11 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
 - `mount` made drive `X:` with the volume name CloudPool. Files listed,
   and a file written to `X:` landed in a member folder.
 - `stats` measured each member and the local folder, then summed them.
+- Then with a real MEGA account plus a local folder: `about mega:` showed
+  `20 GiB` free, `pool` built `cloudpool:`, `stats` showed
+  `21.5 GB` for MEGA and `30.0 GB` for the folder, and `mount` made `X:`.
+  A file written to `X:` landed in the folder. A file copied to `mega:`
+  showed up on `X:` after the one minute dir cache time. Reads worked.
 
 Not tested with a real cloud account on this machine: that needs the
 account holder to finish the login once.
