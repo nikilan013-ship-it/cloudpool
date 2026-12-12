@@ -11,6 +11,7 @@ CLOUDPOOL_HOME to a temporary folder.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp(prefix="cloudpool-test-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
         self.old_root = cloudpool.ROOT
         self.old_env = {key: os.environ.pop(key) for key in list(os.environ)
                         if key.startswith("CLOUDPOOL_")}
@@ -120,6 +122,7 @@ class PolicyNameTests(unittest.TestCase):
 class ErasureCodingTests(unittest.TestCase):
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp(prefix="cloudpool-ec-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
 
     def split(self, data: bytes, k: int = 3, n: int = 5) -> Path:
         source = self.temp / "data.bin"
@@ -171,6 +174,7 @@ class EmptyStateTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp(prefix="cloudpool-empty-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
         self.script = Path(__file__).resolve().parent / "cloudpool.py"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith("CLOUDPOOL_")}
