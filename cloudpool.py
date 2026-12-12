@@ -354,7 +354,7 @@ def cmd_members(args: argparse.Namespace) -> int:
         ready = "ready" if member in configured else "NOT CONFIGURED yet"
         print(f"{member:<14}{member + ':':<16}{ready}")
     if state["local"]:
-        print(f"{'(local)':<14}{state['local']:<16}ready")
+        print(f"{'(local)':<14}{state['local']}  (ready)")
     return 0
 
 
@@ -374,14 +374,25 @@ def cmd_local(args: argparse.Namespace) -> int:
 def build_upstreams(state: dict) -> list[str]:
     upstreams = [upstream_of(m) for m in state["members"]]
     if state["local"]:
-        upstreams.append(f'local="{state["local"]}"')
+        # A local folder is an upstream too. rclone wants the path in quotes
+        # when it has a space, and no "local=" prefix.
+        upstreams.append(f'"{state["local"]}"')
     return upstreams
 
 
 def cmd_pool(args: argparse.Namespace) -> int:
     state = load_state()
-    if not state["members"]:
+    if not state["members"] and not state["local"]:
         print("Nothing to pool. Add a member first:  python cloudpool.py add mega")
+        return 2
+
+    upstreams = build_upstreams(state)
+    # The union backend refuses to point at a single upstream.
+    if len(upstreams) < 2:
+        print("error: a pool needs at least two members, and you have one.", file=sys.stderr)
+        print("Add a second account, or a local folder:", file=sys.stderr)
+        print("  python cloudpool.py add onedrive", file=sys.stderr)
+        print("  python cloudpool.py local C:/path/to/folder", file=sys.stderr)
         return 2
 
     missing = [m for m in state["members"] if m not in set(remote_names())]
@@ -390,7 +401,6 @@ def cmd_pool(args: argparse.Namespace) -> int:
         print("Configure each one once:  rclone config create <name> <type>", file=sys.stderr)
         return 2
 
-    upstreams = build_upstreams(state)
     # epmfs = existing path, most free space. New files go to the member
     # with the most room that already has the folder.
     create_policy = "all" if args.mirror else "epmfs"
@@ -420,10 +430,10 @@ def cmd_pool(args: argparse.Namespace) -> int:
 
 def cmd_stats(args: argparse.Namespace) -> int:
     state = load_state()
-    if not state["members"]:
+    if not state["members"] and not state["local"]:
         print("The pool is empty. Add one:  python cloudpool.py add mega")
         return 2
-    if not rclone():
+    if state["members"] and not rclone():
         print("rclone is not installed, so free space cannot be measured.")
         print("Install it: https://rclone.org/install/")
         return 2
@@ -454,6 +464,22 @@ def cmd_stats(args: argparse.Namespace) -> int:
             totals[key] += value
         print(f"{member:<14}{human(total):>12}{human(used):>12}{human(free):>12}  ok")
 
+    if state["local"]:
+        try:
+            usage = shutil.disk_usage(state["local"])
+        except OSError:
+            unknown.append("(local)")
+            print(f"{'(local)':<14}{'-':>12}{'-':>12}{'-':>12}  folder is missing")
+        else:
+            measured += 1
+            totals["total"] += usage.total
+            totals["used"] += usage.used
+            totals["free"] += usage.free
+            print(
+                f"{'(local)':<14}{human(usage.total):>12}{human(usage.used):>12}"
+                f"{human(usage.free):>12}  ok"
+            )
+
     print("-" * 76)
     print(f"{'POOLED':<14}{human(totals['total']):>12}{human(totals['used']):>12}{human(totals['free']):>12}")
     print()
@@ -468,8 +494,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_mount(args: argparse.Namespace) -> int:
     state = load_state()
-    if not state["members"]:
+    if not state["members"] and not state["local"]:
         print("The pool is empty. Add one:  python cloudpool.py add mega")
+        return 2
+    if POOL_NAME not in set(remote_names()):
+        print(f"error: the pool remote '{POOL_NAME}:' does not exist yet.", file=sys.stderr)
+        print("Build it first:  python cloudpool.py pool", file=sys.stderr)
         return 2
 
     is_windows = platform.system() == "Windows"

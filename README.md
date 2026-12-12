@@ -60,8 +60,9 @@ one provider, chosen by policy. So:
 ## Install
 
 1. Install rclone: <https://rclone.org/install/>
+   On Windows: `winget install Rclone.Rclone`
 2. On Windows, install WinFsp so a drive letter can appear:
-   <https://winfsp.dev/rel/>
+   <https://winfsp.dev/rel/> (or `winget install WinFsp.WinFsp`)
 3. Get this repo:
 
 ```bash
@@ -90,7 +91,13 @@ python cloudpool.py doctor
 
 # 5. Build the pool
 python cloudpool.py pool
+```
 
+A pool needs at least two members. One account alone is not a pool,
+and rclone refuses a union with a single upstream. Add a second
+account, or a local folder, before you run `pool`.
+
+```bash
 # 6. Measure real free space
 python cloudpool.py stats
 
@@ -140,10 +147,19 @@ rclone about cloudpool:
 
 ## Tested
 
-The tool builds and runs its own commands on Python 3.15 / Windows.
-`services`, `doctor`, `members`, `add`, `local` and `pool --dry-run`
-were run. `stats` and `mount` need rclone and WinFsp installed on your
-machine, so they were only checked for a clean error message.
+Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
+
+- Install with `winget install Rclone.Rclone` and `winget install WinFsp.WinFsp`.
+  winget puts `rclone.exe` in a package folder, not on PATH, so copy it to a
+  folder that is on PATH. `doctor` then shows rclone and WinFsp as found.
+- `services`, `add`, `local`, `members`, `pool` and `stats` were run.
+- `pool` refuses a single member with a clear message, as rclone requires.
+- `mount` made drive `X:` with the volume name CloudPool. Files listed,
+  and a file written to `X:` landed in a member folder.
+- `stats` measured each member and the local folder, then summed them.
+
+Not tested with a real cloud account on this machine: that needs the
+account holder to finish the login once.
 
 ## License
 
