@@ -1,0 +1,19 @@
+{
+  "profiles": {
+    "photos": {
+      "source": "~/Pictures",
+      "dest": "cloudpool:Photos",
+      "filters": ["*.jpg", "*.jpeg", "*.png", "*.heic", "!*.tmp"],
+      "hooks": {
+        "on_complete": "echo photos sync finished for {profile}",
+        "on_error": "echo photos sync failed for {profile} with exit {exit}"
+      }
+    },
+    "archive": {
+      "source": "~/Archive",
+      "dest": "cloudpool:Archive",
+      "filters": ["!*.tmp"],
+      "bwlimit": "10M"
+    }
+  }
+}

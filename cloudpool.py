@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 POOL_NAME = "cloudpool"
 
 # The provider registry is data, not code. Priority, high to low:
@@ -1446,6 +1446,434 @@ def print_cost_table() -> None:
     print("Prices are the ones written in providers.json. Check the provider site.")
 
 
+# -------------------------------------------------- verify, fix and trash
+
+TRASH_DIR = ".cloudpool-trash"
+
+
+def resolve_pool(state: dict, name: str | None) -> str:
+    saved = (state.get("pools") or {}).get(name or "default") or {}
+    return saved.get("remote") or pool_remote(name)
+
+
+def member_sources(state: dict, pool_name: str | None) -> list[str]:
+    saved = (state.get("pools") or {}).get(pool_name or "default") or {}
+    members = saved.get("members") or state["members"]
+    sources = [f"{member}:" for member in members]
+    if state["local"]:
+        sources.append(state["local"])
+    return sources
+
+
+def join_source(source: str, path: str) -> str:
+    if source.endswith(":"):
+        return f"{source}{path}"
+    return str(Path(source) / path)
+
+
+def list_files(source: str) -> dict[str, dict]:
+    proc = run_rclone(["lsjson", "-R", "--files-only", source])
+    if proc.returncode != 0:
+        return {}
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return {}
+    found = {}
+    for item in items:
+        if not isinstance(item, dict) or not item.get("Path"):
+            continue
+        found[item["Path"]] = {
+            "size": item.get("Size"),
+            "mtime": item.get("ModTime"),
+            "hashes": item.get("Hashes") or {},
+        }
+    return found
+
+
+def pick_winner(group: list[dict], strategy: str) -> dict:
+    if strategy == "largest":
+        return max(group, key=lambda item: item.get("size") or 0)
+    if strategy == "primary":
+        return group[0]
+    return max(group, key=lambda item: str(item.get("mtime") or ""))
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    state = load_state()
+    if not state["members"] and not state["local"]:
+        print("The pool is empty. Add one:  python cloudpool.py add mega")
+        return 2
+    sources = member_sources(state, args.pool)
+    if len(sources) < 2:
+        print("error: verify compares two or more members. The pool has one.", file=sys.stderr)
+        return 2
+
+    groups: dict[str, list[dict]] = {}
+    for source in sources:
+        print(f"reading {source}")
+        data = list_files(source)
+        print(f"  {len(data)} file(s)")
+        for path, info in data.items():
+            groups.setdefault(path, []).append({"member": source, "path": path, **info})
+
+    shared = {path: group for path, group in groups.items() if len(group) > 1}
+    differ = []
+    for path, group in shared.items():
+        sizes = {item.get("size") for item in group}
+        times = {item.get("mtime") for item in group}
+        hashes = {tuple(sorted((item.get("hashes") or {}).items())) for item in group}
+        if len(sizes) > 1 or len(times) > 1 or len(hashes) > 1:
+            differ.append((path, group))
+
+    print()
+    print(f"{len(shared)} file(s) sit on more than one member.")
+    if not differ:
+        print("All shared files have the same size, time and hash.")
+        return 0
+
+    print(f"{len(differ)} of them differ:")
+    for path, group in differ[: args.max_files]:
+        print(f"  {path}")
+        for item in group:
+            print(f"    {item['member']:<16}{human(item.get('size') or 0):>10}  {item.get('mtime')}")
+    if len(differ) > args.max_files:
+        print(f"  ... and {len(differ) - args.max_files} more. Use --max-files to show more.")
+
+    if not args.fix:
+        print()
+        print("To copy the winner over the others:")
+        print(f"  python cloudpool.py verify --fix --strategy {args.strategy}")
+        return 1
+
+    fixed = 0
+    for path, group in differ[: args.max_files]:
+        winner = pick_winner(group, args.strategy)
+        for item in group:
+            if item["member"] == winner["member"]:
+                continue
+            proc = run_rclone([
+                "copyto",
+                join_source(winner["member"], path),
+                join_source(item["member"], path),
+            ])
+            if proc.returncode == 0:
+                fixed += 1
+            else:
+                print(f"  could not copy to {item['member']}: {path}", file=sys.stderr)
+    print(f"Copied {fixed} file(s) from the winning member.")
+    return 0
+
+
+def trash_stamp(folder: str) -> str | None:
+    """'2026-12-12T15-00-00' -> date, else None."""
+    head = folder.split("T")[0]
+    try:
+        return datetime.date.fromisoformat(head).isoformat()
+    except ValueError:
+        return None
+
+
+def cmd_trash(args: argparse.Namespace) -> int:
+    state = load_state()
+    if not state["members"] and not state["local"]:
+        print("The pool is empty. Add one:  python cloudpool.py add mega")
+        return 2
+    remote = resolve_pool(state, args.pool)
+    action = args.action or "list"
+
+    if action == "put":
+        if not args.path:
+            print("error: give the file, for example: trash put Photos/old.jpg", file=sys.stderr)
+            return 2
+        stamp = datetime.datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        target = f"{TRASH_DIR}/{stamp}/{args.path.strip('/')}"
+        proc = run_rclone(["moveto", f"{remote}:{args.path}", f"{remote}:{target}"])
+        if proc.returncode != 0:
+            print("error: the move failed. Is that path in the pool?", file=sys.stderr)
+            return 1
+        print(f"Moved to {target}")
+        print("Restore it with:  python cloudpool.py trash restore " + target)
+        return 0
+
+    if action == "restore":
+        if not args.path:
+            print("error: give the trash path from `trash list`.", file=sys.stderr)
+            return 2
+        raw = args.path.strip().strip("/").replace("\\", "/")
+        if not raw.startswith(TRASH_DIR + "/"):
+            raw = f"{TRASH_DIR}/{raw}"
+        parts = raw.split("/")
+        if len(parts) < 3:
+            print(f"error: give the path from `trash list`, {TRASH_DIR}/<stamp>/<file>", file=sys.stderr)
+            return 2
+        back = "/".join(parts[2:])
+        proc = run_rclone(["moveto", f"{remote}:{raw}", f"{remote}:{back}"])
+        if proc.returncode != 0:
+            print("error: the restore failed.", file=sys.stderr)
+            return 1
+        print(f"Restored to {back}")
+        return 0
+
+    if action == "empty":
+        stamps = []
+        proc = run_rclone(["lsf", "--dirs-only", f"{remote}:{TRASH_DIR}"])
+        for line in (proc.stdout or "").splitlines():
+            name = line.strip().rstrip("/")
+            if name:
+                stamps.append(name)
+        if not stamps:
+            print("The trash is empty.")
+            return 0
+        keep_after = None
+        if args.older_than:
+            days = int(str(args.older_than).rstrip("d") or 0)
+            keep_after = datetime.date.today() - datetime.timedelta(days=days)
+        removed = 0
+        for name in stamps:
+            day = trash_stamp(name)
+            if keep_after and day and datetime.date.fromisoformat(day) >= keep_after:
+                continue
+            if not args.confirm:
+                print(f"would purge {TRASH_DIR}/{name}")
+                continue
+            run_rclone(["purge", f"{remote}:{TRASH_DIR}/{name}"])
+            removed += 1
+        if not args.confirm:
+            print("Nothing was deleted. Add --confirm to delete these.")
+        else:
+            print(f"Purged {removed} trash folder(s).")
+        return 0
+
+    proc = run_rclone(["ls", f"{remote}:{TRASH_DIR}"])
+    if proc.returncode != 0:
+        print("The trash folder does not exist yet. It appears after the first "
+              "`trash put`.")
+        return 0
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        print("The trash is empty.")
+        return 0
+    print(f"{'SIZE':>10}  FILE")
+    print("-" * 70)
+    for line in lines:
+        size, _, path = line.strip().partition(" ")
+        try:
+            readable = human(int(size))
+        except ValueError:
+            readable = size
+        print(f"{readable:>10}  {TRASH_DIR}/{path.strip()}")
+    print("-" * 70)
+    print("This trash is a folder inside the pool, not the provider's own trash.")
+    return 0
+
+
+# ------------------------------------------------------------------- sync
+
+
+def load_profiles(explicit: str | None = None) -> tuple[dict, str]:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    candidates.append(state_dir() / "sync-profiles.json")
+    candidates.append(ROOT / "sync-profiles.json")
+    for path in candidates:
+        if path.is_file():
+            data = _read_json(path)
+            if data.get("profiles"):
+                return data["profiles"], str(path)
+    return {}, ""
+
+
+def build_sync_command(name: str, profile: dict) -> list[str]:
+    source = os.path.expanduser(str(profile.get("source") or ""))
+    dest = profile.get("dest") or f"{POOL_NAME}:{name}"
+    command = ["sync", source, dest]
+    for rule in profile.get("filters") or []:
+        rule = str(rule)
+        # rclone wants one filter list, in order: + includes, - excludes.
+        if rule.startswith("!"):
+            command.extend(["--filter", f"- {rule[1:]}"])
+        else:
+            command.extend(["--filter", f"+ {rule}"])
+    if profile.get("bwlimit"):
+        command.extend(["--bwlimit", str(profile["bwlimit"])])
+    if profile.get("extra_args"):
+        command.extend(str(arg) for arg in profile["extra_args"])
+    return command
+
+
+def run_hook(command: str, fields: dict) -> None:
+    text = command
+    for key, value in fields.items():
+        text = text.replace("{" + key + "}", str(value))
+    print(f"hook: {text}")
+    proc = subprocess.run(text, shell=True, capture_output=True, text=True, errors="replace")
+    output = (proc.stdout or "") + (proc.stderr or "")
+    for line in output.splitlines():
+        if line.strip():
+            print(f"  {line.strip()}")
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    profiles, source_file = load_profiles(getattr(args, "profiles", None))
+    if not profiles:
+        print("No sync profiles found. Create sync-profiles.json next to the script:")
+        print('  {"profiles": {"photos": {"source": "~/Pictures",')
+        print('     "dest": "cloudpool:Photos", "filters": ["*.jpg", "!*.tmp"]}}}')
+        return 2
+
+    if args.list:
+        print(f"{len(profiles)} profile(s) from {source_file}")
+        print(f"{'PROFILE':<12}{'SOURCE':<28}{'DEST':<26}FILTERS")
+        print("-" * 92)
+        for name, profile in profiles.items():
+            filters = " ".join(profile.get("filters") or []) or "all files"
+            print(
+                f"{name:<12}{str(profile.get('source', ''))[:27]:<28}"
+                f"{str(profile.get('dest', ''))[:25]:<26}{filters}"
+            )
+        print("-" * 92)
+        print("Run one:  python cloudpool.py sync --profile photos")
+        return 0
+
+    if args.profile:
+        if args.profile not in profiles:
+            print(f"error: no profile '{args.profile}'.", file=sys.stderr)
+            print("Known: " + ", ".join(profiles), file=sys.stderr)
+            return 2
+        chosen = {args.profile: profiles[args.profile]}
+    else:
+        chosen = profiles
+
+    state = load_state()
+    results = state.setdefault("sync", {})
+    failures = 0
+    for name, profile in chosen.items():
+        command = build_sync_command(name, profile)
+        print(f"=== {name}: rclone " + " ".join(f'"{a}"' if " " in a else a for a in command))
+        if args.dry_run:
+            continue
+        started = time.time()
+        proc = run_rclone(command)
+        seconds = int(time.time() - started)
+        for stream in (proc.stdout, proc.stderr):
+            for line in (stream or "").splitlines():
+                if line.strip():
+                    print(f"  {line.strip()}")
+        ok = proc.returncode == 0
+        results[name] = {
+            "when": _now_stamp(),
+            "exit": proc.returncode,
+            "seconds": seconds,
+        }
+        save_state(state)
+        print(f"{name}: {'done' if ok else 'FAILED'} in {seconds}s")
+        if not ok:
+            failures += 1
+        hooks = profile.get("hooks") or {}
+        hook = hooks.get("on_complete") if ok else hooks.get("on_error")
+        if hook:
+            run_hook(str(hook), {"profile": name, "exit": proc.returncode, "dest": profile.get("dest", "")})
+    if args.dry_run:
+        print("Dry run: nothing was copied.")
+        return 0
+    return 1 if failures else 0
+
+
+def schedule_time(expression: str) -> tuple[str, str]:
+    """'daily 02:00' or '0 2 * * *' -> ('DAILY', '02:00')."""
+    text = str(expression or "").strip().lower()
+    for word in ("daily at ", "daily ", "every day at ", "every day "):
+        if text.startswith(word):
+            return "DAILY", text[len(word):].strip()
+    parts = text.split()
+    if len(parts) == 5:
+        minute, hour = parts[0], parts[1]
+        if minute.isdigit() and hour.isdigit():
+            return "DAILY", f"{int(hour):02d}:{int(minute):02d}"
+        if minute == "0" and hour.startswith("*/"):
+            return "HOURLY", f"{int(hour[2:] or 1):02d}:00"
+    return "DAILY", "02:00"
+
+
+def cmd_install_service(args: argparse.Namespace) -> int:
+    script = str(Path(__file__).resolve())
+    python = sys.executable
+    profiles, _ = load_profiles(getattr(args, "profiles", None))
+    if profiles and args.profile and args.profile not in profiles:
+        print(f"error: no profile '{args.profile}'.", file=sys.stderr)
+        return 2
+    task = args.name or f"cloudpool-{args.profile or 'sync'}"
+    run_command = f'"{python}" "{script}" sync --profile {args.profile}'
+    kind, at = schedule_time(args.schedule)
+
+    if platform.system() == "Windows":
+        command = [
+            "schtasks", "/Create", "/TN", task, "/SC", kind,
+            "/ST", at, "/TR", run_command, "/F",
+        ]
+        print("Windows scheduled task command:")
+        print("  " + " ".join(f'"{part}"' if " " in part else part for part in command))
+        if args.dry_run:
+            print("Dry run: the task was not created.")
+            return 0
+        proc = subprocess.run(command, capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            print("error: schtasks failed:", file=sys.stderr)
+            print((proc.stderr or proc.stdout).strip(), file=sys.stderr)
+            print("Run the same command in a terminal that is started as administrator.", file=sys.stderr)
+            return 1
+        print(f"Scheduled task '{task}' created: every day at {at}.")
+        print(f"Remove it with:  schtasks /Delete /TN {task} /F")
+        return 0
+
+    cron = f"{int(at.split(':')[0])} {int(at.split(':')[1])} * * *" if kind == "DAILY" else "0 * * * *"
+    line = f"{cron} {run_command}  # {task}"
+    print("Add this line to your crontab (crontab -e):")
+    print("  " + line)
+    if args.dry_run:
+        print("Dry run: nothing was added.")
+    return 0
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    action = args.action or "list"
+    if platform.system() == "Windows":
+        proc = subprocess.run(
+            ["schtasks", "/Query", "/FO", "LIST"],
+            capture_output=True, text=True, errors="replace",
+        )
+        lines = [line.strip() for line in (proc.stdout or "").splitlines()]
+        names = []
+        for index, line in enumerate(lines):
+            if line.lower().startswith("taskname:") and index + 2 < len(lines):
+                candidate = line.split(":", 1)[1].strip()
+                if "cloudpool" in candidate.lower():
+                    names.append(candidate)
+        if action == "remove":
+            if not args.name:
+                print("error: give --name.", file=sys.stderr)
+                return 2
+            proc = subprocess.run(
+                ["schtasks", "/Delete", "/TN", args.name, "/F"],
+                capture_output=True, text=True, errors="replace",
+            )
+            print((proc.stdout or proc.stderr or "").strip())
+            return proc.returncode
+        if not names:
+            print("No cloudpool scheduled task found.")
+            return 0
+        print("cloudpool scheduled tasks:")
+        for name in names:
+            print(f"  {name}")
+        return 0
+
+    print("On this system cloudpool does not install a service.")
+    print("Use the crontab line that `install-service` prints.")
+    return 0
+
+
 # ----------------------------------------------------------------- entry
 
 
@@ -1461,6 +1889,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="use this provider registry file instead of the default ones",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("sync", help="run a backup profile with rclone sync")
+    p.add_argument("--profile", help="which profile to run (default: all)")
+    p.add_argument("--list", action="store_true", help="show the profiles")
+    p.add_argument("--profiles", help="path to sync-profiles.json")
+    p.add_argument("--dry-run", action="store_true", help="print the commands only")
+    p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("install-service", help="schedule a sync profile to run daily")
+    p.add_argument("--profile", help="profile to run")
+    p.add_argument("--name", help="name of the scheduled task")
+    p.add_argument("--schedule", default="daily 02:00", help='for example "daily 02:00" or "0 2 * * *"')
+    p.add_argument("--profiles", help="path to sync-profiles.json")
+    p.add_argument("--dry-run", action="store_true", help="print the command only")
+    p.set_defaults(func=cmd_install_service)
+
+    p = sub.add_parser("service", help="list or remove the scheduled tasks")
+    p.set_defaults(func=cmd_service, action=None, name=None)
+    ssub = p.add_subparsers(dest="action")
+    q = ssub.add_parser("list", help="show cloudpool scheduled tasks")
+    q.set_defaults(func=cmd_service, name=None)
+    q = ssub.add_parser("remove", help="delete one task")
+    q.add_argument("--name", required=True)
+    q.set_defaults(func=cmd_service)
 
     p = sub.add_parser("providers", help="inspect and edit the provider registry")
     p.set_defaults(func=cmd_providers)
@@ -1531,6 +1983,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("policies", help="list the write policies")
     p.set_defaults(func=cmd_policies)
+
+    p = sub.add_parser("verify", help="compare the same file across members")
+    p.add_argument("--pool", help="which pool to check (default: default)")
+    p.add_argument("--fix", action="store_true", help="copy the winner over the others")
+    p.add_argument(
+        "--strategy",
+        default="newest",
+        choices=["newest", "largest", "primary"],
+        help="which copy wins (default newest)",
+    )
+    p.add_argument("--max-files", type=int, default=20, help="how many files to show or fix")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("trash", help="keep deleted files in a pool folder first")
+    p.set_defaults(func=cmd_trash, action=None, path=None)
+    tsub = p.add_subparsers(dest="action")
+    q = tsub.add_parser("list", help="show what is in the trash")
+    q.add_argument("--pool")
+    q.set_defaults(func=cmd_trash, path=None)
+    q = tsub.add_parser("put", help="move a pool path into the trash")
+    q.add_argument("path")
+    q.add_argument("--pool")
+    q.set_defaults(func=cmd_trash)
+    q = tsub.add_parser("restore", help="move a trash path back")
+    q.add_argument("path")
+    q.add_argument("--pool")
+    q.set_defaults(func=cmd_trash)
+    q = tsub.add_parser("empty", help="delete old trash folders")
+    q.add_argument("--older-than", help="keep folders newer than this, for example 30d")
+    q.add_argument("--confirm", action="store_true", help="really delete")
+    q.add_argument("--pool")
+    q.set_defaults(func=cmd_trash)
 
     p = sub.add_parser("stats", help="measure real free space per member and pooled")
     p.add_argument("--cost", action="store_true", help="add the paid-price table")

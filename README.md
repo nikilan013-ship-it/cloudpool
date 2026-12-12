@@ -247,6 +247,78 @@ two entries are marked `verify` and `add` refuses them with a reason.
 Two kinds of entry do not work through rclone at all: one with an empty
 `rclone_type`, and a `status` of `dead`. `add` says so and stops.
 
+## Check copies and recover files
+
+A pool holds one copy of each file. Copies appear when a file exists on
+more than one member, for example in a mirror pool. `verify` reads every
+member and compares the copies it finds:
+
+```bash
+python cloudpool.py verify                        # report only
+python cloudpool.py verify --fix --strategy newest
+python cloudpool.py verify --strategy largest --max-files 50
+```
+
+The three strategies are `newest` (last change wins), `largest` (biggest
+file wins) and `primary` (the first member in the pool wins). Exit code
+is 1 when copies differ, so a script can catch it.
+
+A trash folder inside the pool holds files you removed on purpose:
+
+```bash
+python cloudpool.py trash put Photos/old.jpg
+python cloudpool.py trash list
+python cloudpool.py trash restore .cloudpool-trash/2026-12-12T14-54-56/Photos/old.jpg
+python cloudpool.py trash empty --older-than 30d --confirm
+```
+
+This is a folder in the pool, not the provider's own trash. `trash put`
+moves the file to `.cloudpool-trash/<time>/<same path>`.
+
+## Backups on a schedule
+
+A profile runs `rclone sync` from a file, `sync-profiles.json`, next to
+the script. It is JSON, not YAML, because cloudpool has no outside
+packages.
+
+```json
+{
+  "profiles": {
+    "photos": {
+      "source": "~/Pictures",
+      "dest": "cloudpool:Photos",
+      "filters": ["*.jpg", "!*.tmp"],
+      "bwlimit": "10M",
+      "hooks": { "on_complete": "echo done: {profile}" }
+    }
+  }
+}
+```
+
+A filter without `!` keeps those files. A filter with `!` skips them.
+The placeholders `{profile}`, `{exit}` and `{dest}` work in a hook.
+
+```bash
+python cloudpool.py sync --list
+python cloudpool.py sync --profile photos
+python cloudpool.py sync --dry-run         # print the commands only
+```
+
+Run a profile every night:
+
+```bash
+python cloudpool.py install-service --profile photos --schedule "daily 02:00" --dry-run
+python cloudpool.py install-service --profile photos --schedule "daily 02:00"
+python cloudpool.py service list
+python cloudpool.py service remove --name cloudpool-photos
+```
+
+On Windows this makes a Task Scheduler job, and the task may need an
+administrator terminal. On Linux and macOS, `install-service` prints a
+crontab line and adds nothing; add the line with `crontab -e`.
+
+The last run of each profile is stored in `~/.cloudpool/state.json`.
+
 ## Use it from code
 
 The pool is a normal rclone remote, so every rclone command works:
@@ -294,8 +366,16 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
 - `quota`, `quota add`, `quota reset`, `bonus`, `bonus --claim`,
   `stats --cost`, `doctor --deep`, `doctor --idle` and `doctor --speed`
   were run. `doctor --deep` reached `mega:` in 2.4 s and recorded the
-  visit. `doctor --speed` copied one 256 KiB file up and down through
+  visit.   `doctor --speed` copied one 256 KiB file up and down through
   MEGA, then deleted it from the member.
+- `verify` found one file that differed between two local test remotes,
+  `--fix --strategy newest` copied the newer copy over the older one, and
+  the next `verify` was clean. `trash put`, `list`, `restore` and `empty`
+  moved a file out of the pool and back.
+- `sync` ran a profile with a `*.jpg` keep filter and a `*.tmp` skip
+  filter: the JPEG landed in the destination and the `.tmp` file did not.
+  A hook ran after it. `install-service --dry-run` printed the
+  `schtasks` command but made no task.
 
 Not tested with a real cloud account on this machine: that needs the
 account holder to finish the login once.
