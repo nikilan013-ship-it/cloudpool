@@ -15,12 +15,14 @@ policy you choose. The biggest single file is limited by that provider.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 VERSION = "1.0.0"
@@ -343,6 +345,23 @@ def remote_names() -> list[str]:
     return [line.strip().rstrip(":") for line in proc.stdout.splitlines() if line.strip()]
 
 
+def parse_size(text: str) -> int:
+    """'2G', '500MB', '1024' -> bytes. Raises ValueError."""
+    cleaned = str(text).strip().lower().replace(" ", "")
+    if not cleaned:
+        raise ValueError("empty size")
+    cut = 0
+    while cut < len(cleaned) and (cleaned[cut].isdigit() or cleaned[cut] == "."):
+        cut += 1
+    number, unit = cleaned[:cut], cleaned[cut:].rstrip("b") or "b"
+    if not number:
+        raise ValueError(f"no number in '{text}'")
+    units = {"b": 1, "k": 1000, "m": 1000 ** 2, "g": 1000 ** 3, "t": 1000 ** 4}
+    if unit not in units:
+        raise ValueError(f"unknown unit in '{text}'")
+    return int(float(number) * units[unit])
+
+
 def human(size: float | int) -> str:
     size = float(size)
     for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
@@ -573,6 +592,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(f"That is {totals['free'] / GB:.0f} GB of free space, about {TB / totals['free']:.0f}x short of 1 TB.")
     if unknown:
         print(f"No numbers for: {', '.join(unknown)}")
+    if args.cost:
+        print_cost_table()
     return 0
 
 
@@ -640,7 +661,91 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     configured = set(remote_names())
     ready = [m for m in state["members"] if m in configured]
     print(f"members  {len(state['members'])} in list, {len(ready)} ready in rclone")
+
+    if args.deep:
+        deep_check(state["members"])
+    if args.speed:
+        speed_check(state["members"])
+    if args.deep or args.idle:
+        print()
+        print("Idle account check:")
+        print_idle_warnings(state["members"])
     return 0
+
+
+def deep_check(members: list[str]) -> None:
+    print()
+    if not members:
+        print("Deep check: no cloud member in the list yet. Add one:  add mega")
+        return
+    print("Deep check: login and answer time")
+    print(f"{'MEMBER':<14}{'LOGIN':<8}{'WAIT':>8}{'FREE':>11}  NOTE")
+    print("-" * 76)
+    advice = []
+    quota_data = load_quota()["providers"]
+    for member in members:
+        started = time.perf_counter()
+        proc = run_rclone(["about", f"{member}:", "--json"])
+        waited = int((time.perf_counter() - started) * 1000)
+        if proc.returncode != 0:
+            print(f"{member:<14}{'FAIL':<8}{waited:>6}ms{'-':>11}  login expired or blocked")
+            advice.append(f"Reconnect {member}: rclone config reconnect {member}:")
+            continue
+        mark_seen(member)
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            data = {}
+        free = int(data.get("free") or 0)
+        notes = []
+        limits = quota_limits(member)
+        limit = limits.get("daily_download_gb")
+        down_today = used_today(quota_data.get(member, {}), "download")
+        if limit and down_today > limit * GB * 0.8:
+            notes.append(f"near daily download limit ({human(down_today)} of {human(limit * GB)})")
+        if waited > 3000:
+            notes.append("slow answer, the connection or the provider may be busy")
+        print(f"{member:<14}{'OK':<8}{waited:>6}ms{human(free):>11}  {', '.join(notes) or 'ok'}")
+    print("-" * 76)
+    if advice:
+        print("What to do:")
+        for line in advice:
+            print(f"  {line}")
+
+
+def speed_check(members: list[str]) -> None:
+    print()
+    if not members:
+        print("Speed test: no cloud member in the list yet.")
+        return
+    sample = Path(os.environ.get("TEMP", "/tmp")) / "cloudpool-speed.bin"
+    size = 256 * 1024
+    sample.write_bytes(os.urandom(size))
+    print(f"Speed test: one {human(size)} test file, up then down, then deleted")
+    print(f"{'MEMBER':<14}{'UP':>12}{'DOWN':>12}  NOTE")
+    print("-" * 62)
+    for member in members:
+        remote = f"{member}:.cloudpool-speed-test.bin"
+        started = time.perf_counter()
+        up = run_rclone(["copyto", str(sample), remote])
+        up_seconds = max(time.perf_counter() - started, 0.001)
+        if up.returncode != 0:
+            print(f"{member:<14}{'failed':>12}{'-':>12}  upload refused or quota full")
+            continue
+        back = sample.with_name("cloudpool-speed-back.bin")
+        started = time.perf_counter()
+        down = run_rclone(["copyto", remote, str(back)])
+        down_seconds = max(time.perf_counter() - started, 0.001)
+        if back.exists():
+            back.unlink()
+        run_rclone(["deletefile", remote])
+        up_rate = (size / 1000 ** 2) / up_seconds
+        down_rate = (size / 1000 ** 2) / down_seconds if down.returncode == 0 else 0
+        note = "ok" if down.returncode == 0 else "download failed, the test file may stay on the member"
+        print(f"{member:<14}{up_rate:>9.2f} MB/s{down_rate:>9.2f} MB/s  {note}")
+    print("-" * 62)
+    print("One small file is not a full speed test. It shows that both ways work.")
+    sample.unlink(missing_ok=True)
 
 
 def cmd_providers(args: argparse.Namespace) -> int:
@@ -822,6 +927,306 @@ def providers_import(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ quota
+
+
+def quota_path() -> Path:
+    return state_dir() / "quota.json"
+
+
+def bonus_path() -> Path:
+    return state_dir() / "bonus.json"
+
+
+def today_key() -> str:
+    return datetime.date.today().isoformat()
+
+
+def month_key() -> str:
+    return datetime.date.today().strftime("%Y-%m")
+
+
+def load_quota() -> dict:
+    data = _read_json(quota_path()) if quota_path().exists() else {}
+    data.setdefault("providers", {})
+    return data
+
+
+def save_quota(data: dict) -> None:
+    state_dir().mkdir(parents=True, exist_ok=True)
+    quota_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _now_stamp() -> str:
+    return datetime.datetime.now().replace(microsecond=0).isoformat()
+
+
+def record_usage(pid: str, kind: str, nbytes: int) -> None:
+    """Add to the day and month counters for one provider and kind."""
+    data = load_quota()
+    entry = data["providers"].setdefault(pid, {})
+    counter = entry.setdefault(kind, {})
+    for key in (today_key(), month_key()):
+        counter[key] = int(counter.get(key, 0)) + int(nbytes)
+    save_quota(data)
+
+
+def mark_seen(pid: str) -> None:
+    data = load_quota()
+    data["providers"].setdefault(pid, {})["last_seen"] = _now_stamp()
+    save_quota(data)
+
+
+def used_today(entry: dict, kind: str) -> int:
+    return int((entry.get(kind) or {}).get(today_key(), 0))
+
+
+def used_month(entry: dict, kind: str) -> int:
+    return int((entry.get(kind) or {}).get(month_key(), 0))
+
+
+def quota_limits(pid: str) -> dict:
+    return ((SERVICE_INDEX.get(pid) or {}).get("quota") or {})
+
+
+def show_limit(value) -> str:
+    return f"{float(value):g} GB" if value else "-"
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    data = load_quota()
+    action = getattr(args, "action", None) or "show"
+    provider = getattr(args, "provider", None)
+
+    if action == "reset":
+        if provider:
+            data["providers"].pop(provider, None)
+        else:
+            data["providers"] = {}
+        save_quota(data)
+        print("Quota counters cleared." if not provider else f"Cleared the counters for '{provider}'.")
+        return 0
+
+    if action == "add":
+        if not provider:
+            print("error: name the provider, for example: quota add mega --download 2G", file=sys.stderr)
+            return 2
+        if not getattr(args, "download", None) and not getattr(args, "upload", None):
+            print("error: give --download and/or --upload.", file=sys.stderr)
+            return 2
+        for kind, value in (
+            ("download", getattr(args, "download", None)),
+            ("upload", getattr(args, "upload", None)),
+        ):
+            if not value:
+                continue
+            try:
+                size = parse_size(value)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            record_usage(provider, kind, size)
+            print(f"Recorded {human(size)} {kind} for '{provider}'.")
+        return 0
+
+    state = load_state()
+    names = list(dict.fromkeys([*state["members"], *data["providers"].keys()]))
+    if not names:
+        print("Nothing counted yet. Add a member:  python cloudpool.py add mega")
+        print("Then record real use:  python cloudpool.py quota add mega --download 2G")
+        return 0
+    print(f"{'PROVIDER':<12}{'DOWN TODAY':>12}{'LIMIT':>10}{'DOWN MONTH':>12}{'LIMIT':>10}{'UP TODAY':>11}  LAST SEEN")
+    print("-" * 92)
+    for pid in names:
+        entry = data["providers"].get(pid, {})
+        limits = quota_limits(pid)
+        down_today = used_today(entry, "download")
+        down_month = used_month(entry, "download")
+        up_today = used_today(entry, "upload")
+        last = entry.get("last_seen")
+        print(
+            f"{pid:<12}{human(down_today):>12}"
+            f"{show_limit(limits.get('daily_download_gb')):>10}"
+            f"{human(down_month):>12}"
+            f"{show_limit(limits.get('monthly_download_gb')):>10}"
+            f"{human(up_today):>11}  {last or 'never'}"
+        )
+    print("-" * 92)
+    print("These numbers count what you record with 'quota add'. rclone does not")
+    print("report real use, so add your own transfers if you need an exact figure.")
+    return 0
+
+
+# ------------------------------------------------------------------ bonus
+
+
+def load_bonus() -> dict:
+    data = _read_json(bonus_path()) if bonus_path().exists() else {}
+    data.setdefault("claimed", {})
+    return data
+
+
+def save_bonus(data: dict) -> None:
+    state_dir().mkdir(parents=True, exist_ok=True)
+    bonus_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def bonus_total(entry: dict, claimed: list[str]) -> int:
+    """Extra GB this account can hold, counting claimed items only."""
+    bonus = entry.get("bonus") or {}
+    total = 0
+    for name, size in (bonus.get("achievements") or {}).items():
+        if name in claimed:
+            total += int(size)
+    return total
+
+
+def cmd_bonus(args: argparse.Namespace) -> int:
+    data = load_bonus()
+    claims = data["claimed"]
+
+    if args.claim:
+        if not args.provider:
+            print("error: name the provider, for example: bonus mega --claim mobile_app", file=sys.stderr)
+            return 2
+        entry = SERVICE_INDEX.get(args.provider) or {}
+        known = (entry.get("bonus") or {}).get("achievements") or {}
+        if args.claim not in known:
+            print(f"error: '{args.claim}' is not a bonus for '{args.provider}'.", file=sys.stderr)
+            print("Known: " + (", ".join(known) or "none"), file=sys.stderr)
+            return 2
+        claims.setdefault(args.provider, [])
+        if args.claim not in claims[args.provider]:
+            claims[args.provider].append(args.claim)
+            save_bonus(data)
+        print(f"Marked '{args.claim}' as claimed for '{args.provider}'.")
+        return 0
+
+    if args.provider:
+        entry = SERVICE_INDEX.get(args.provider)
+        if not entry:
+            print(f"error: unknown provider '{args.provider}'.", file=sys.stderr)
+            return 2
+        mine = claims.get(args.provider, [])
+        bonus = entry.get("bonus") or {}
+        base = int(entry.get("free_gb") or 0)
+        achievements = bonus.get("achievements") or {}
+        print(f"{entry.get('display_name', args.provider)} bonus tracker")
+        print("-" * 40)
+        print(f"{'Base free:':<22}{base} GB")
+        if achievements:
+            achieved = bonus_total(entry, mine)
+            print(f"{'Claimed so far:':<22}{achieved} GB")
+            for name, size in achievements.items():
+                mark = "claimed" if name in mine else "not claimed"
+                print(f"  {name:<20}{size:>3} GB  {mark}")
+        referral = bonus.get("referral_gb") or 0
+        share = 0
+        if referral:
+            share = max(0, min(args.referrals or 0, bonus.get("max_referrals") or 0))
+            cap = bonus.get("max_referrals") or 0
+            print(f"  {'referrals':<20}{referral:>3} GB each, up to {cap}")
+            if share:
+                print(f"    {share} referral(s) counted: {share * referral} GB")
+        print("-" * 40)
+        print(f"Now: {base + bonus_total(entry, mine) + share * referral} GB")
+        if achievements:
+            print("Mark one as done:  python cloudpool.py bonus " + args.provider + " --claim <name>")
+        return 0
+
+    rows = [
+        (pid, entry)
+        for pid, entry in SERVICE_INDEX.items()
+        if entry.get("bonus") and entry.get("status") == "alive"
+    ]
+    if not rows:
+        print("No provider in the registry lists a bonus.")
+        return 0
+    print(f"{'PROVIDER':<12}{'BASE':>7}{'CLAIMED':>9}{'OPEN':>7}  ACHIEVEMENTS")
+    print("-" * 74)
+    for pid, entry in rows:
+        mine = claims.get(pid, [])
+        achievements = (entry.get("bonus") or {}).get("achievements") or {}
+        open_items = [name for name in achievements if name not in mine]
+        print(
+            f"{pid:<12}{str(entry.get('free_gb', 0)) + ' GB':>7}"
+            f"{str(bonus_total(entry, mine)) + ' GB':>9}{len(open_items):>7}  "
+            + (", ".join(achievements) or "-")
+        )
+    print("-" * 74)
+    print("A bonus is free space the provider gives after a task. Do the task on")
+    print("their site or app first, then mark it here with --claim.")
+    return 0
+
+
+# ------------------------------------------------------------- idle + cost
+
+
+def idle_days(pid: str) -> tuple[int | None, int | None]:
+    entry = load_quota()["providers"].get(pid, {})
+    stamp = entry.get("last_seen")
+    policy = (SERVICE_INDEX.get(pid) or {}).get("idle_policy") or {}
+    limit = policy.get("days")
+    if not stamp:
+        return None, limit
+    try:
+        then = datetime.datetime.fromisoformat(stamp)
+    except ValueError:
+        return None, limit
+    return (datetime.datetime.now() - then).days, limit
+
+
+def print_idle_warnings(members: list[str]) -> None:
+    warned = 0
+    for pid in members:
+        days, limit = idle_days(pid)
+        if days is None or not limit:
+            continue
+        if days >= limit * 0.8:
+            action = ((SERVICE_INDEX.get(pid) or {}).get("idle_policy") or {}).get("action", "warn")
+            print(f"  idle: {pid} last seen {days} days ago (policy: {action} at {limit})")
+            warned += 1
+    if warned == 0:
+        print("  idle: no member is near its idle limit.")
+
+
+def price_per_tb(entry: dict) -> tuple[float | None, dict]:
+    paid = entry.get("paid") or {}
+    per_tb = paid.get("price_per_tb_month")
+    if per_tb is None and paid.get("price_per_month") and paid.get("space_tb"):
+        per_tb = paid["price_per_month"] / paid["space_tb"]
+    return (float(per_tb) if per_tb is not None else None), paid
+
+
+def print_cost_table() -> None:
+    rows = []
+    for pid, entry in SERVICE_INDEX.items():
+        if entry.get("status") == "dead":
+            continue
+        per_tb, paid = price_per_tb(entry)
+        if per_tb is None:
+            continue
+        rows.append((pid, entry, per_tb, paid))
+    print()
+    print(f"{'PROVIDER':<12}{'FREE':>9}  {'PAID PATH':<24}{'/TB/MO':>8}  EGRESS")
+    print("-" * 76)
+    for pid, entry, per_tb, paid in rows:
+        free = f"{entry.get('free_gb')} GB" if entry.get("free_gb") else "no free"
+        path = str(paid.get("plan") or "by use")[:25]
+        egress = "free" if paid.get("no_egress") else "charged"
+        print(f"{pid:<12}{free:>9}  {path:<24}{'$' + format(per_tb, '.2f'):>8}  {egress}")
+    print("-" * 76)
+    if not rows:
+        print("No price data in the registry yet. Add a 'paid' block to an entry.")
+        return
+    cheapest = min(rows, key=lambda row: row[2])
+    for target in (1, 10):
+        cost = cheapest[2] * target
+        print(f"Cheapest {target} TB: {cheapest[0]} at about ${cost:.0f}/month "
+              f"(${cheapest[2]:.2f}/TB/month).")
+    print("Prices are the ones written in providers.json. Check the provider site.")
+
+
 # ----------------------------------------------------------------- entry
 
 
@@ -901,6 +1306,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_pool)
 
     p = sub.add_parser("stats", help="measure real free space per member and pooled")
+    p.add_argument("--cost", action="store_true", help="add the paid-price table")
     p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("mount", help="mount the pool as a disk")
@@ -910,7 +1316,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_mount)
 
     p = sub.add_parser("doctor", help="check rclone, WinFsp or FUSE, and members")
+    p.add_argument("--deep", action="store_true", help="test each member login and answer time")
+    p.add_argument("--speed", action="store_true", help="copy a small test file up and down")
+    p.add_argument("--idle", action="store_true", help="warn about accounts near their idle limit")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("quota", help="show or record transfer use against provider limits")
+    p.set_defaults(func=cmd_quota, provider=None)
+    qsub = p.add_subparsers(dest="action")
+    q = qsub.add_parser("show", help="show the counters")
+    q.set_defaults(func=cmd_quota, provider=None)
+    q = qsub.add_parser("add", help="record a transfer you made")
+    q.add_argument("provider")
+    q.add_argument("--download", help="amount to record, for example 2G")
+    q.add_argument("--upload", help="amount to record, for example 500M")
+    q.set_defaults(func=cmd_quota)
+    q = qsub.add_parser("reset", help="clear the counters")
+    q.add_argument("provider", nargs="?")
+    q.set_defaults(func=cmd_quota)
+
+    p = sub.add_parser("bonus", help="show free-space bonuses and mark them claimed")
+    p.add_argument("provider", nargs="?")
+    p.add_argument("--claim", help="mark one bonus as done")
+    p.add_argument("--referrals", type=int, help="how many referrals you made")
+    p.set_defaults(func=cmd_bonus)
     return parser
 
 

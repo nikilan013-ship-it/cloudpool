@@ -8,6 +8,7 @@
     "status": "alive",
     "note": "End-to-end encrypted. Transfer quota limits downloads.",
     "tags": ["encrypted", "e2e", "quota-limited"],
+    "paid": { "plan": "Pro I 2 TB", "price_per_month": 9.99, "space_tb": 2 },
     "tier": "free",
     "auth": "login",
     "capabilities": {
@@ -33,6 +34,7 @@
     "status": "alive",
     "note": "15 GB shared with Gmail and Photos.",
     "tags": ["workspace", "collaborative"],
+    "paid": { "plan": "Google One 2 TB", "price_per_month": 9.99, "space_tb": 2, "no_egress": true },
     "tier": "freemium",
     "capabilities": {
       "checksum": "md5",
@@ -62,6 +64,7 @@
     "status": "alive",
     "note": "250 MB file cap and 10 GB/month download cap on free.",
     "tags": ["enterprise", "limited"],
+    "paid": { "plan": "Starter 100 GB", "price_per_month": 5.0, "space_tb": 0.1, "no_egress": true },
     "tier": "free",
     "quota": { "monthly_download_gb": 10 }
   },
@@ -74,6 +77,7 @@
     "status": "alive",
     "note": "2 GB at sign-up, 10 GB after tasks and referrals. Idle accounts are deleted.",
     "tags": ["tasks", "referrals", "idle-delete"],
+    "paid": { "plan": "Premium 2 TB", "price_per_month": 9.99, "space_tb": 2, "no_egress": true },
     "tier": "free",
     "bonus": {
       "referral_gb": 1,
@@ -113,6 +117,7 @@
     "status": "alive",
     "note": "5 GB since 2016, not 15 GB.",
     "tags": ["microsoft", "office"],
+    "paid": { "plan": "Microsoft 365 1 TB", "price_per_month": 6.99, "space_tb": 1, "no_egress": true },
     "tier": "free"
   },
   "yandex": {
@@ -135,6 +140,7 @@
     "status": "alive",
     "note": "2 GB, 3 devices.",
     "tags": ["sync", "device-limit"],
+    "paid": { "plan": "Plus 2 TB", "price_per_month": 11.99, "space_tb": 2, "no_egress": true },
     "tier": "free"
   },
   "backblaze": {
@@ -146,6 +152,7 @@
     "status": "alive",
     "note": "10 GB free, then $6/TB/month. No egress fee.",
     "tags": ["s3", "s3-compatible", "cheap", "no-egress"],
+    "paid": { "plan": "B2 by use", "price_per_tb_month": 6.0, "no_egress": true },
     "tier": "freemium",
     "capabilities": {
       "checksum": "sha1",
@@ -163,6 +170,7 @@
     "status": "alive",
     "note": "25 GB free trial. Decentralized and encrypted.",
     "tags": ["decentralized", "s3", "s3-compatible", "encrypted"],
+    "paid": { "plan": "By use", "price_per_tb_month": 4.0, "no_egress": false },
     "tier": "freemium"
   },
   "idrive": {
@@ -174,6 +182,7 @@
     "status": "alive",
     "note": "5 GB free. rclone uses the s3 backend with the IDrive e2 endpoint.",
     "tags": ["backup", "s3", "s3-compatible"],
+    "paid": { "plan": "e2 by use", "price_per_tb_month": 6.0, "no_egress": false },
     "tier": "freemium"
   },
   "wasabi": {
@@ -185,6 +194,7 @@
     "status": "alive",
     "note": "No free tier. About $7/TB/month, no egress fee.",
     "tags": ["s3", "s3-compatible", "no-egress", "paid"],
+    "paid": { "plan": "Hot storage", "price_per_tb_month": 6.99, "no_egress": true },
     "tier": "paid"
   },
   "adrive": {

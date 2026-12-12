@@ -127,6 +127,48 @@ python cloudpool.py pool
 Unmount: press Ctrl+C in the mount window. On Windows you can also
 right-click the drive and choose Eject.
 
+## Quota, cost and health
+
+Free plans limit transfers, not only space. MEGA gives 20 GB but limits
+downloads, for example. cloudpool keeps a counter per provider:
+
+```bash
+python cloudpool.py quota                       # counters and limits
+python cloudpool.py quota add mega --download 2G
+python cloudpool.py quota add mega --upload 500M
+python cloudpool.py quota reset mega
+```
+
+rclone does not report real use, so the counters hold only what you
+record. The limits come from the `quota` block in `providers.json`.
+
+Prices live in the `paid` block of `providers.json`. Check them on the
+provider site before you trust them.
+
+```bash
+python cloudpool.py stats --cost      # free space plus the paid price per TB
+```
+
+Health of every member:
+
+```bash
+python cloudpool.py doctor --deep     # login, answer time, quota warning
+python cloudpool.py doctor --speed    # one 256 KiB file up and down, then deleted
+python cloudpool.py doctor --idle     # warn about accounts near their idle limit
+```
+
+Bonuses are free space for a task, such as installing the phone app:
+
+```bash
+python cloudpool.py bonus                       # every provider with a bonus
+python cloudpool.py bonus mega                  # one provider, in detail
+python cloudpool.py bonus mega --claim mobile_app
+python cloudpool.py bonus mega --referrals 3
+```
+
+Do the task on the provider site or app first. `--claim` only records
+that you did it; it does not claim the space for you.
+
 ## Providers are data, not code
 
 The provider list lives in `providers.json`, not in the script. Edit it,
@@ -201,6 +243,11 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
 - `providers list`, `show`, `search`, `add`, `remove`, `validate`,
   `export` and `import` were run. `validate` found the two providers that
   rclone 1.76 cannot reach (MediaFire, Icedrive).
+- `quota`, `quota add`, `quota reset`, `bonus`, `bonus --claim`,
+  `stats --cost`, `doctor --deep`, `doctor --idle` and `doctor --speed`
+  were run. `doctor --deep` reached `mega:` in 2.4 s and recorded the
+  visit. `doctor --speed` copied one 256 KiB file up and down through
+  MEGA, then deleted it from the member.
 
 Not tested with a real cloud account on this machine: that needs the
 account holder to finish the login once.
