@@ -8,6 +8,7 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![Platform: Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)]()
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-success.svg)]()
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support%20the%20project-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/nikilan013)
 
 cloudpool joins the cloud accounts you already own into one drive, using
 [rclone](https://rclone.org/). You sign in to each provider once with
@@ -396,6 +397,13 @@ erasure coding round trip.
 - Free tiers change. `stats` reports what a member has now.
 - Some providers rate-limit transfers. Large copies can pause.
 - A pool is not a backup. Keep a second copy of important data.
+
+## Support the project
+
+cloudpool is free and MIT licensed. If it saves you time, you can buy me a
+coffee:
+
+[<img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" height="36">](https://www.buymeacoffee.com/nikilan013)
 
 ## License
 
