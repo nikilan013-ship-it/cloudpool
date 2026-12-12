@@ -10,7 +10,7 @@
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-success.svg)]()
 [![Release](https://img.shields.io/github/v/release/nikilan013-ship-it/cloudpool?display_name=tag)](https://github.com/nikilan013-ship-it/cloudpool/releases)
 [![Dashboard](https://img.shields.io/badge/screenshot-dashboard-blue.svg)](assets/dashboard.png)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support%20the%20project-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/nikilan013)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support%20the%20project-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/nikilan)
 
 cloudpool joins the cloud accounts you already own into one drive, using
 [rclone](https://rclone.org/). You sign in to each provider once with
@@ -415,7 +415,7 @@ erasure coding round trip.
 cloudpool is free and MIT licensed. If it saves you time, you can buy me a
 coffee:
 
-[<img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" height="36">](https://www.buymeacoffee.com/nikilan013)
+[<img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" height="36">](https://buymeacoffee.com/nikilan)
 
 ## License
 
