@@ -351,6 +351,16 @@ cloudpool is still one file with no outside packages. The plan asked for
 a folder of thirty modules; I did not split it, because the single file
 runs and the split would risk the working commands for no user gain.
 
+A small test file guards the main parts:
+
+```bash
+python -m unittest -v test_cloudpool
+```
+
+It uses only the standard library and does not need rclone. It checks
+`parse_size`, the config order, the policy names, the `ec` round trip
+and the error you get with an empty pool.
+
 ## First run, migration and shell completion
 
 ```bash
