@@ -19,6 +19,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -37,6 +38,9 @@ MAX_SAMPLES = 240
 MAX_CHECKS = 30
 
 STATS_CACHE: dict = {"when": 0.0, "data": None}
+FILES_CACHE_SECONDS = 30
+MAX_FILES = 5000
+FILES_CACHE: dict = {"when": 0.0, "data": None}
 
 
 def state_dir() -> Path:
@@ -191,6 +195,168 @@ def stats(refresh: bool = False) -> dict:
     return data
 
 
+def member_info(name: str) -> dict | None:
+    for row in members_json():
+        if row.get("member") == name:
+            return row
+    return None
+
+
+def file_target(action: str, member: str, path: str) -> tuple[str, str, str]:
+    info = member_info(member)
+    if info is None:
+        return "", "", "unknown member"
+    if not info.get("ready"):
+        return "", "", "member not signed in"
+    rel = str(path or "").replace("\\", "/").strip("/")
+    if not rel or ".." in rel.split("/"):
+        return "", "", "bad file path"
+    local_path = str(info.get("path") or "")
+    if local_path and (member == "(local)" or Path(local_path).is_absolute()):
+        root = Path(local_path).resolve()
+        target = (root / rel).resolve()
+        if target != root and root not in target.parents:
+            return "", "", "file is outside the folder"
+        return str(target), str(root), ""
+    remote = str(info.get("remote") or "")
+    if not remote:
+        return "", "", "member has no remote"
+    return remote + rel, "", ""
+
+
+def path_guard(member: str, path: str) -> str:
+    _, _, err = file_target("", member, path)
+    return err
+
+
+def delete_file(member: str, path: str) -> dict:
+    target, root, err = file_target("delete", member, path)
+    if err:
+        return {"ok": False, "output": err}
+    if root:
+        try:
+            item = Path(target)
+            if not item.is_file():
+                return {"ok": False, "output": "file not found"}
+            item.unlink()
+        except OSError as exc:
+            return {"ok": False, "output": f"could not delete: {exc}"}
+    else:
+        try:
+            proc = run_rclone(["deletefile", target], timeout=180)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "output": f"delete did not run: {exc}"}
+        if proc.returncode != 0:
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            return {"ok": False, "output": out or "delete failed"}
+    FILES_CACHE.update(when=0.0, data=None)
+    return {"ok": True, "output": f"Deleted {path} from {member}."}
+
+
+def read_file_bytes(member: str, path: str):
+    target, root, err = file_target("download", member, path)
+    if err:
+        return b"", None, err
+    if root:
+        try:
+            item = Path(target)
+            if not item.is_file():
+                return b"", None, "file not found"
+            return item.read_bytes(), item.name, ""
+        except OSError as exc:
+            return b"", None, f"could not read: {exc}"
+    try:
+        proc = subprocess.run(
+            [rclone_bin(), "cat", target], capture_output=True, timeout=180,
+            stdin=subprocess.DEVNULL, creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return b"", None, f"download did not run: {exc}"
+    if proc.returncode != 0:
+        msg = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        return b"", None, msg or "download failed"
+    rel = str(path or "").replace("\\", "/").strip("/")
+    return proc.stdout or b"", rel.rsplit("/", 1)[-1] or rel, ""
+
+
+def files_data(force: bool = False) -> dict:
+    age = time.time() - FILES_CACHE["when"]
+    if not force and FILES_CACHE["data"] is not None and age < FILES_CACHE_SECONDS:
+        return FILES_CACHE["data"]
+    rows: list[dict] = []
+    errors: list[str] = []
+    truncated = False
+    for member in members_json():
+        name = str(member.get("member") or "")
+        remote = str(member.get("remote") or "")
+        path = str(member.get("path") or "")
+        if not member.get("ready"):
+            errors.append(f"{name}: not signed in")
+            continue
+        if path and (name == "(local)" or Path(path).is_absolute()):
+            base = Path(path)
+            if not base.is_dir():
+                errors.append(f"{name}: folder not found")
+                continue
+            for item in sorted(base.rglob("*")):
+                if not item.is_file():
+                    continue
+                if len(rows) >= MAX_FILES:
+                    truncated = True
+                    break
+                try:
+                    info = item.stat()
+                except OSError:
+                    continue
+                rel = item.relative_to(base).as_posix()
+                rows.append({
+                    "path": rel,
+                    "name": item.name,
+                    "size": info.st_size,
+                    "member": name,
+                    "location": str(item),
+                    "modtime": datetime.datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                })
+            continue
+        if not remote:
+            errors.append(f"{name}: no remote")
+            continue
+        try:
+            proc = run_rclone(["lsjson", remote, "--recursive"], timeout=180)
+            entries = json.loads(proc.stdout or "[]") if proc.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            errors.append(f"{name}: could not list files ({exc})")
+            continue
+        if proc.returncode != 0:
+            errors.append(f"{name}: could not list files")
+            continue
+        for entry in entries:
+            if entry.get("IsDir"):
+                continue
+            if len(rows) >= MAX_FILES:
+                truncated = True
+                break
+            rel = str(entry.get("Path") or "")
+            rows.append({
+                "path": rel,
+                "name": rel.rsplit("/", 1)[-1],
+                "size": entry.get("Size") or 0,
+                "member": name,
+                "location": remote + rel,
+                "modtime": str(entry.get("ModTime") or "")[:16].replace("T", " "),
+            })
+    rows.sort(key=lambda row: row["path"].lower())
+    data = {
+        "files": rows,
+        "count": len(rows),
+        "errors": errors,
+        "truncated": truncated,
+        "scanned": now_stamp(),
+    }
+    FILES_CACHE.update(when=time.time(), data=data)
+    return data
+
+
 def status() -> dict:
     state = read_state()
     saved = (state.get("pools") or {}).get("default") or {}
@@ -253,6 +419,159 @@ def run_action(name: str, provider: str = "") -> dict:
     return result
 
 
+# --- sign in without a terminal -------------------------------------------
+# Paste mode: providers that take a user name and a password.
+LOGIN_FIELDS = {
+    "mega": [("user", "Mega email"), ("pass", "Mega password")],
+    "webdav": [("url", "WebDAV URL"), ("user", "User name"), ("pass", "Password")],
+}
+
+JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()
+TOKEN_RE = re.compile(
+    r"Paste the following into your remote machine --->\s*(\{.*?\})\s*<---End paste", re.S)
+
+
+def rclone_bin() -> str:
+    return shutil.which("rclone") or str(Path.home() / "bin" / "rclone.exe")
+
+
+def run_rclone(args: list[str], timeout: float = 120) -> subprocess.CompletedProcess:
+    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    return subprocess.run(
+        [rclone_bin(), *args], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def provider_row(pid: str) -> dict | None:
+    return next((row for row in providers_json() if row["id"] == pid), None)
+
+
+def remember_member(name: str) -> None:
+    try:
+        run_cloudpool(["add", name], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def test_remote(name: str) -> dict:
+    try:
+        proc = run_rclone(["lsd", f"{name}:", "--max-depth", "1"], timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "output": f"the test did not run: {exc}"}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return {"ok": proc.returncode == 0, "output": out}
+
+
+def public_job(job: dict | None) -> dict | None:
+    if not job:
+        return None
+    return {"state": job.get("state"), "log": job.get("log"), "when": job.get("when")}
+
+
+def sign_in_with_fields(pid: str, fields: dict) -> dict:
+    row = provider_row(pid)
+    if row is None:
+        return {"ok": False, "output": "Unknown provider. Press Refresh page and try again."}
+    wanted = LOGIN_FIELDS.get(row.get("rclone_type") or "")
+    if not wanted:
+        return {"ok": False, "output": "This provider needs the browser sign-in."}
+    pairs: list[str] = []
+    missing: list[str] = []
+    for key, label in wanted:
+        value = str(fields.get(key) or "").strip()
+        if not value:
+            missing.append(label)
+        pairs += [key, value]
+    if missing:
+        return {"ok": False, "output": "Fill in: " + ", ".join(missing)}
+    try:
+        proc = run_rclone(["config", "create", pid, row["rclone_type"], *pairs,
+                           "--obscure", "--non-interactive"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "output": f"rclone did not run: {exc}"}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        return {"ok": False, "output": "rclone could not save the login:\n" + (out or "no output")}
+    remember_member(pid)
+    test = test_remote(pid)
+    if test["ok"]:
+        return {"ok": True, "output": f"Signed in '{pid}'. The login works.\n\n"
+                + (test["output"] or "The account is empty.")}
+    return {"ok": False, "output": f"Saved the login for '{pid}', but the test failed:\n"
+            + test["output"]}
+
+
+def start_browser_sign_in(pid: str) -> dict:
+    row = provider_row(pid)
+    if row is None:
+        return {"ok": False, "output": "Unknown provider. Press Refresh page and try again."}
+    if not row.get("rclone_type"):
+        return {"ok": False, "output": "This provider has no rclone backend."}
+    with JOBS_LOCK:
+        old = JOBS.get(pid) or {}
+        proc = old.get("proc")
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        job = {"state": "running", "log": "opening the sign-in page...", "when": now_stamp()}
+        JOBS[pid] = job
+    threading.Thread(target=run_authorize, args=(pid, row["rclone_type"], job),
+                     daemon=True).start()
+    return {"ok": True, "job": public_job(job)}
+
+
+def run_authorize(pid: str, rtype: str, job: dict) -> None:
+    flags = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            [rclone_bin(), "authorize", rtype], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+            creationflags=flags,
+        )
+    except OSError as exc:
+        job.update(state="error", log=f"rclone authorize did not start: {exc}")
+        return
+    job["proc"] = proc
+    text = ""
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        text += line
+        clean = line.strip()
+        if clean and not clean.startswith("{") and "<---" not in clean:
+            job["log"] = clean[-180:]
+    proc.wait()
+    job.pop("proc", None)
+    if proc.returncode != 0:
+        job.update(state="error", log="The browser sign-in stopped. Nothing changed.")
+        return
+    match = TOKEN_RE.search(text)
+    if not match:
+        job.update(state="error", log="No token came back from the sign-in page.")
+        return
+    job["log"] = "saving the login..."
+    try:
+        created = run_rclone(["config", "create", pid, rtype, "token", match.group(1),
+                              "--non-interactive"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        job.update(state="error", log=f"rclone did not run: {exc}")
+        return
+    if created.returncode != 0:
+        out = ((created.stdout or "") + (created.stderr or "")).strip()
+        job.update(state="error", log="Could not save the login: " + (out or "no output"))
+        return
+    remember_member(pid)
+    test = test_remote(pid)
+    if test["ok"]:
+        job.update(state="done", ok=True,
+                   log=f"Signed in '{pid}'. The login works.")
+    else:
+        job.update(state="done", ok=False,
+                   log=f"Saved the login for '{pid}', but the test failed: "
+                       + (test["output"] or "no output"))
+
+
 PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -271,7 +590,6 @@ PAGE = """<!doctype html>
     font: 15px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
   }
   .wrap { max-width: 960px; margin: 0 auto; padding: 28px 20px 48px; }
-  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
   h1 { font-size: 24px; margin: 0; letter-spacing: -0.2px; }
   .version { color: var(--soft); font-size: 13px; }
   .sub { color: var(--soft); margin: 6px 0 24px; font-size: 14px; }
@@ -303,6 +621,11 @@ PAGE = """<!doctype html>
   button:hover { border-color: #c6cbe0; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button:disabled { opacity: .55; cursor: progress; }
+  input {
+    width: 100%; font: inherit; border: 1px solid var(--line); background: #fff;
+    color: var(--ink); padding: 9px 12px; border-radius: 9px;
+  }
+  input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
   pre {
     background: #101527; color: #d7dcef; border-radius: 12px; padding: 14px 16px;
     font: 12.5px/1.5 "Cascadia Mono", Consolas, monospace; min-height: 90px;
@@ -316,6 +639,19 @@ PAGE = """<!doctype html>
   .connect select { min-width: 230px; }
   #chart { width: 100%; height: 150px; display: block; margin-top: 8px; }
   .legend { display: flex; gap: 16px; color: var(--soft); font-size: 12.5px; margin-top: 6px; }
+  details.tutorial { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; margin-bottom: 6px; }
+  details.tutorial summary { cursor: pointer; font-weight: 600; }
+  details.tutorial summary::marker { color: var(--accent); }
+  .steps { margin: 12px 0 0; padding-left: 0; list-style: none; }
+  .steps li { margin: 0 0 14px; padding-left: 34px; position: relative; }
+  .steps li b { display: block; }
+  .steps .note { color: var(--soft); font-size: 13.5px; }
+  .stepnum { position: absolute; left: 0; top: 0; width: 23px; height: 23px; line-height: 23px;
+    text-align: center; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+    font-size: 12px; font-weight: 700; }
+  .field { margin-top: 10px; }
+  .field .label { margin-bottom: 4px; }
+  .note { color: var(--soft); font-size: 13.5px; margin: 8px 0 0; }
   footer { color: var(--soft); font-size: 12.5px; margin-top: 30px; }
 </style>
 </head>
@@ -326,6 +662,38 @@ PAGE = """<!doctype html>
     <span class="version" id="version"></span>
   </header>
   <p class="sub">One drive built from the cloud accounts you own. This page runs on your PC.</p>
+
+  <details class="tutorial" open>
+    <summary>How to use this page, step by step</summary>
+    <ol class="steps">
+      <li><span class="stepnum">1</span><b>Add a new account</b>
+        <span class="note">Go to <em>Connect an account</em>. Pick a provider you already own.
+        Type the email and password, or press <em>Sign in with the browser</em>, and finish on
+        the provider page. CloudPool saves the login and tests it for you. You never open a
+        terminal. The account also goes into the pool list.</span></li>
+      <li><span class="stepnum">2</span><b>Measure the free space</b>
+        <span class="note">Press <em>Measure free space</em>. CloudPool asks every member for
+        its real free space. The first card then shows a true number, not a guess.</span></li>
+      <li><span class="stepnum">3</span><b>Connect the members into one pool</b>
+        <span class="note">Press <em>Rebuild pool</em>. CloudPool writes the union remote
+        <code>cloudpool:</code> and puts every ready member inside it.
+        The Members table and the pool card show the result.</span></li>
+      <li><span class="stepnum">4</span><b>Verify the copies</b>
+        <span class="note">Press <em>Check copies</em>. CloudPool compares the same file on
+        every member and reports differences. The last-check card keeps the result.
+        Run it after a big upload, or once a week.</span></li>
+      <li><span class="stepnum">5</span><b>Edit the pool</b>
+        <span class="note">Drop a member: <code>python cloudpool.py remove NAME</code>.
+        Add a folder on this PC: <code>python cloudpool.py local "C:\\Folder"</code>.
+        Change where new files go: <code>python cloudpool.py config set policy lus</code>
+        (see <code>python cloudpool.py policies</code> for all names).
+        Press <em>Rebuild pool</em> after any change.</span></li>
+      <li><span class="stepnum">6</span><b>Use the drive</b>
+        <span class="note">Mount it: <code>python cloudpool.py mount --target X:</code>.
+        Then copy files to <code>X:</code> like a normal disk.
+        Check the setup any time with <code>python cloudpool.py doctor</code>.</span></li>
+    </ol>
+  </details>
 
   <div class="grid">
     <div class="card">
@@ -378,14 +746,16 @@ PAGE = """<!doctype html>
   <section>
     <h2>Connect an account</h2>
     <div class="card">
-      <div class="connect">
-        <select id="provider"></select>
-        <button class="primary" onclick="connectProvider()">Add to the pool</button>
+      <div class="field">
+        <div class="label">1. Pick a provider you own</div>
+        <div class="connect">
+          <select id="provider" onchange="renderSignIn()"></select>
+          <button class="primary" id="signinbutton" onclick="signIn()">Sign in</button>
+          <button onclick="addOnly()">Add without a login</button>
+        </div>
+        <p class="note" id="provnote"></p>
       </div>
-      <p class="empty" style="margin-top:10px;">
-        Adding puts the account in the pool list. The sign-in itself happens once in a
-        terminal, because rclone asks for the password there.
-      </p>
+      <div id="signinfields"></div>
     </div>
   </section>
 
@@ -397,7 +767,35 @@ PAGE = """<!doctype html>
       <button onclick="act('stats')">Measure free space</button>
       <button onclick="refresh()">Refresh page</button>
     </div>
+    <p class="note">
+      <strong>Measure free space</strong> asks every member for its free space.<br>
+      <strong>Rebuild pool</strong> joins the ready members into the pool. Run it after you
+      add, remove or edit a member.<br>
+      <strong>Check copies</strong> compares the same file on every member.<br>
+      <strong>Refresh page</strong> reads the state again. It sends nothing.
+    </p>
     <pre id="output">Ready. Pick an action above.</pre>
+  </section>
+
+  <section>
+    <h2 id="filescount">Files</h2>
+    <div class="field">
+      <input id="filesearch" type="text" placeholder="Search a file name, a folder, or a member" oninput="renderFiles()">
+      <div class="connect" style="margin-top:10px;">
+        <select id="filemember" onchange="renderFiles()"></select>
+        <button onclick="loadFiles(true)">Scan files again</button>
+      </div>
+      <p class="note" id="filesnote"></p>
+    </div>
+    <div class="card" style="padding: 6px 18px; margin-top:12px;">
+      <table>
+        <thead>
+          <tr><th>File</th><th>Location</th><th class="right">Size</th><th>Changed</th><th>Member</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="files"></tbody>
+      </table>
+      <p class="empty" id="emptyfiles" hidden>No files yet. Scan files again after you upload a file.</p>
+    </div>
   </section>
 
   <footer>Local only: the page listens on 127.0.0.1 and does not send data to the internet.</footer>
@@ -470,6 +868,19 @@ async function refresh() {
     const checks = document.getElementById("checks");
     checks.innerHTML = info.checks.map(line => '<span class="check">' + line + "</span>").join("");
 
+    const select = document.getElementById("provider");
+    const current = info.providers || [];
+    if (!current.length) {
+      select.innerHTML = '<option value="">Every provider is already in the pool</option>';
+    } else {
+      select.innerHTML = current.map(row =>
+        '<option value="' + row.id + '">' + row.name +
+        (row.free_gb ? " - " + row.free_gb + " GB free" : "") + "</option>").join("");
+    }
+    PROVIDERS = {};
+    for (const row of current) PROVIDERS[row.id] = row;
+    renderSignIn();
+
     const members = info.members;
     document.getElementById("emptymembers").hidden = members.length > 0;
     let stats = {};
@@ -493,16 +904,6 @@ async function refresh() {
     document.getElementById("measured").textContent =
       stats.error ? stats.error : "measured on " + (stats.measured || 0) + " member(s)";
 
-    const select = document.getElementById("provider");
-    const current = info.providers || [];
-    if (!current.length) {
-      select.innerHTML = '<option value="">Every provider is already in the pool</option>';
-    } else {
-      select.innerHTML = current.map(row =>
-        '<option value="' + row.id + '">' + row.name +
-        (row.free_gb ? " - " + row.free_gb + " GB free" : "") + "</option>").join("");
-    }
-
     const history = await get("/api/history");
     drawChart(history.samples || []);
     document.getElementById("output").textContent = "Ready. Pick an action above.";
@@ -512,8 +913,8 @@ async function refresh() {
   }
 }
 
-async function post(payload) {
-  const response = await fetch("/api/action", {
+async function post(payload, path) {
+  const response = await fetch(path || "/api/action", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
@@ -540,7 +941,121 @@ async function act(name) {
   }
 }
 
-async function connectProvider() {
+let PROVIDERS = {};
+const NL = String.fromCharCode(10);
+
+const LOGIN_FIELDS = {
+  mega: [
+    {key: "user", label: "Mega email", type: "text"},
+    {key: "pass", label: "Mega password", type: "password"}
+  ],
+  webdav: [
+    {key: "url", label: "WebDAV address", type: "text"},
+    {key: "user", label: "User name", type: "text"},
+    {key: "pass", label: "Password", type: "password"}
+  ]
+};
+
+function currentProvider() {
+  const select = document.getElementById("provider");
+  return select && select.value ? PROVIDERS[select.value] : null;
+}
+
+function renderSignIn() {
+  const box = document.getElementById("signinfields");
+  const note = document.getElementById("provnote");
+  const button = document.getElementById("signinbutton");
+  const row = currentProvider();
+  box.innerHTML = "";
+  if (!row) {
+    note.textContent = "There is no provider left to add.";
+    button.hidden = true;
+    return;
+  }
+  button.hidden = false;
+  const wanted = LOGIN_FIELDS[row.rclone_type] || null;
+  if (wanted) {
+    note.textContent = "Type the login for " + row.name +
+      " here. CloudPool saves it and tests it. No terminal.";
+    button.textContent = "Sign in";
+    box.innerHTML = wanted.map(field =>
+      '<div class="field"><div class="label">' + field.label + '</div>' +
+      '<input id="f-' + field.key + '" type="' + field.type + '" autocomplete="off" ' +
+      'spellcheck="false" placeholder="Paste here"></div>').join("");
+  } else {
+    note.textContent = row.name +
+      " asks you to sign in on its own web page. Press the button and finish the sign-in there.";
+    button.textContent = "Sign in with the browser";
+    box.innerHTML = '<p class="note" id="joblog"></p>';
+  }
+}
+
+async function signIn() {
+  const row = currentProvider();
+  if (!row) return;
+  const out = document.getElementById("output");
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach(button => button.disabled = true);
+  const wanted = LOGIN_FIELDS[row.rclone_type] || null;
+  try {
+    if (wanted) {
+      const fields = {};
+      for (const field of wanted) {
+        const input = document.getElementById("f-" + field.key);
+        fields[field.key] = input ? input.value : "";
+      }
+      out.textContent = "Saving the login for " + row.id + "...";
+      const result = await post({ provider: row.id, fields: fields }, "/api/signin");
+      const text = (result.ok ? "$ signed in" : "$ not signed in") + NL +
+        (result.output || "no output");
+      if (result.ok) await refresh();
+      out.textContent = text;
+    } else {
+      out.textContent = "Opening the sign-in page for " + row.id + "...";
+      const started = await post({ provider: row.id, browser: true });
+      if (!started.ok) {
+        out.textContent = started.output || "The sign-in did not start.";
+        return;
+      }
+      out.textContent = "Waiting for the browser sign-in..." + NL +
+        ((started.job || {}).log || "");
+      pollJob(row.id);
+    }
+  } catch (error) {
+    out.textContent = "The sign-in failed: " + error;
+  } finally {
+    buttons.forEach(button => button.disabled = false);
+  }
+}
+
+async function pollJob(pid) {
+  const out = document.getElementById("output");
+  const log = document.getElementById("joblog");
+  let job = null;
+  try {
+    const info = await get("/api/job?provider=" + encodeURIComponent(pid));
+    job = info.job;
+  } catch (error) {
+    out.textContent = "Cannot reach the dashboard server. " + error;
+    return;
+  }
+  if (!job) return;
+  if (log) log.textContent = job.log || "";
+  if (job.state === "running") {
+    out.textContent = "Waiting for the browser sign-in..." + NL + (job.log || "");
+    setTimeout(() => pollJob(pid), 1500);
+    return;
+  }
+  const finished = (job.state === "done" ? "$ done" : "$ stopped") + NL + (job.log || "");
+  const worked = job.state === "done" && (job.log || "").indexOf("The login works") !== -1;
+  if (worked) {
+    await refresh();
+    renderSignIn();
+  }
+  out.textContent = finished;
+}
+
+async function addOnly() {
   const select = document.getElementById("provider");
   if (!select.value) return;
   const out = document.getElementById("output");
@@ -549,10 +1064,11 @@ async function connectProvider() {
   out.textContent = "Adding " + select.value + "...";
   try {
     const result = await post({ action: "add", provider: select.value });
-    out.textContent = (result.ok ? "$ done" : "$ exit " + result.code) +
-      "\\n" + (result.output || "no output") +
-      (result.hint ? "\\n\\n" + result.hint : "");
-    await refresh();
+    const text = (result.ok ? "$ done" : "$ exit " + result.code) + NL +
+      (result.output || "no output") +
+      (result.hint ? NL + NL + result.hint : "");
+    if (result.ok) await refresh();
+    out.textContent = text;
   } catch (error) {
     out.textContent = "The action failed: " + error;
   } finally {
@@ -560,7 +1076,75 @@ async function connectProvider() {
   }
 }
 
+let FILES = [];
+let FILES_SCANNED = "";
+function esc(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+async function renderFiles() {
+  const search = (document.getElementById("filesearch").value || "").toLowerCase();
+  const only = document.getElementById("filemember").value || "";
+  const rows = (FILES || []).filter(row =>
+    (!only || row.member === only) &&
+    (!search || (row.path + " " + row.location + " " + row.member).toLowerCase().includes(search)));
+  document.getElementById("files").innerHTML = rows.slice(0, 500).map(row =>
+    "<tr><td><strong>" + esc(row.name) + "</strong><br><span class='empty'>" + esc(row.path) + "</span></td>" +
+    "<td>" + esc(row.location) + "</td>" +
+    '<td class="right">' + size(row.size) + "</td>" +
+    "<td>" + esc(row.modtime || "-") + "</td>" +
+    "<td>" + esc(row.member) + "</td>" +
+    '<td><button data-member="' + esc(row.member) + '" data-path="' + esc(row.path) + '" class="dlbtn">Download</button> ' +
+    '<button data-member="' + esc(row.member) + '" data-path="' + esc(row.path) + '" class="delbtn">Delete</button></td></tr>').join("");
+  document.querySelectorAll(".dlbtn").forEach(function(b) { b.onclick = function() { downloadFile(b.getAttribute("data-member"), b.getAttribute("data-path")); }; });
+  document.querySelectorAll(".delbtn").forEach(function(b) { b.onclick = function() { deleteFile(b.getAttribute("data-member"), b.getAttribute("data-path")); }; });
+  document.getElementById("emptyfiles").hidden = rows.length > 0;
+  document.getElementById("filescount").textContent = "Files (" + rows.length + ")";
+  const note = document.getElementById("filesnote");
+  const extra = rows.length > 500 ? " The list stops at 500. Use the search box." : "";
+  note.textContent = FILES_SCANNED ? ("Last scan: " + FILES_SCANNED + extra) : "";
+}
+async function loadFiles(force) {
+  const note = document.getElementById("filesnote");
+  if (force) note.textContent = "Scanning files...";
+  try {
+    const data = await get("/api/files" + (force ? "?scan=1" : ""));
+    FILES = data.files || [];
+    FILES_SCANNED = data.scanned || "";
+    const select = document.getElementById("filemember");
+    const names = [...new Set(FILES.map(row => row.member))];
+    const old = select.value;
+    select.innerHTML = '<option value="">All members</option>' + names.map(name => '<option value="' + esc(name) + '">' + esc(name) + '</option>').join("");
+    if (names.includes(old)) select.value = old;
+    renderFiles();
+    if (data.errors && data.errors.length) {
+      note.textContent = (FILES_SCANNED ? "Last scan: " + FILES_SCANNED + " " : "") + "Not scanned: " + data.errors.join("; ");
+    }
+    if (data.truncated) {
+      note.textContent = (note.textContent ? note.textContent + " " : "") + "The list stops at 5000 files.";
+    }
+  } catch (error) {
+    note.textContent = "Cannot scan files: " + error;
+  }
+}
+function fileUrl(member, path) {
+  return "/api/download?member=" + encodeURIComponent(member) + "&path=" + encodeURIComponent(path);
+}
+function downloadFile(member, path) {
+  window.open(fileUrl(member, path), "_blank");
+}
+async function deleteFile(member, path) {
+  if (!confirm("Delete " + path + " from " + member + "?")) return;
+  try {
+    const result = await post({member: member, path: path}, "/api/delete");
+    const note = document.getElementById("filesnote");
+    note.textContent = result.output || (result.ok ? "Deleted." : "Delete failed.");
+    if (result.ok) loadFiles(true);
+  } catch (error) {
+    document.getElementById("filesnote").textContent = "Delete failed: " + error;
+  }
+}
 refresh();
+loadFiles(false);
 </script>
 </body>
 </html>
@@ -599,11 +1183,39 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/history":
             data = load_history()
             self.send_json({"samples": data["samples"], "checks": data["checks"]})
+        elif path == "/api/files":
+            self.send_json(files_data("scan=1" in self.path))
+        elif path == "/api/download":
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            params = {}
+            for part in query.split("&"):
+                if "=" in part:
+                    key, value = part.split("=", 1)
+                    from urllib.parse import unquote_plus
+                    params[key] = unquote_plus(value)
+            data, name, err = read_file_bytes(params.get("member", ""), params.get("path", ""))
+            if err:
+                self.send_json({"error": err}, 404)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        elif path == "/api/job":
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            pid = ""
+            for part in query.split("&"):
+                if part.startswith("provider="):
+                    pid = part.split("=", 1)[1]
+            self.send_json({"job": public_job(JOBS.get(pid))})
         else:
             self.send_json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
-        if self.path.split("?")[0] != "/api/action":
+        path = self.path.split("?")[0]
+        if path not in ("/api/action", "/api/signin", "/api/delete"):
             self.send_json({"error": "not found"}, 404)
             return
         length = int(self.headers.get("Content-Length") or 0)
@@ -612,8 +1224,18 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self.send_json({"ok": False, "code": 2, "output": "bad request"}, 400)
             return
-        self.send_json(run_action(str(payload.get("action") or ""),
-                                  str(payload.get("provider") or "")))
+        provider = str(payload.get("provider") or "")
+        if path == "/api/signin":
+            fields = payload.get("fields")
+            self.send_json(sign_in_with_fields(provider, fields if isinstance(fields, dict) else {}))
+            return
+        if payload.get("browser"):
+            self.send_json(start_browser_sign_in(provider))
+            return
+        if path == "/api/delete":
+            self.send_json(delete_file(str(payload.get("member") or ""), str(payload.get("path") or "")))
+            return
+        self.send_json(run_action(str(payload.get("action") or ""), provider))
 
 
 def main() -> int:
