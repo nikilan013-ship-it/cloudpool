@@ -7,11 +7,15 @@ Then open:         http://127.0.0.1:8765
 It starts a small server on this PC only (127.0.0.1). It calls
 cloudpool.py for the data, so it shows the same numbers as the tool.
 No account, no login, no internet.
+
+The page also keeps a small history in ~/.cloudpool/dashboard.json:
+free space samples and the result of each copy check.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -28,8 +32,20 @@ SCRIPT = ROOT / "cloudpool.py"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 STATS_CACHE_SECONDS = 60
+SAMPLE_GAP_SECONDS = 120
+MAX_SAMPLES = 240
+MAX_CHECKS = 30
 
 STATS_CACHE: dict = {"when": 0.0, "data": None}
+
+
+def state_dir() -> Path:
+    home = os.environ.get("CLOUDPOOL_HOME")
+    return Path(home) if home else Path.home() / ".cloudpool"
+
+
+def history_path() -> Path:
+    return state_dir() / "dashboard.json"
 
 
 def python_bin() -> str:
@@ -52,12 +68,68 @@ def run_cloudpool(args: list[str], timeout: float = 180) -> subprocess.Completed
 
 
 def read_state() -> dict:
-    home = os.environ.get("CLOUDPOOL_HOME")
-    folder = Path(home) if home else Path.home() / ".cloudpool"
     try:
-        return json.loads((folder / "state.json").read_text(encoding="utf-8"))
+        return json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"members": [], "local": None}
+
+
+def load_history() -> dict:
+    try:
+        data = json.loads(history_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data.setdefault("samples", [])
+    data.setdefault("checks", [])
+    return data
+
+
+def save_history(data: dict) -> None:
+    try:
+        history_path().parent.mkdir(parents=True, exist_ok=True)
+        history_path().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: cannot save history: {exc}", file=sys.stderr)
+
+
+def now_stamp() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+
+
+def add_sample(data: dict) -> None:
+    if "error" in data or not data.get("pooled"):
+        return
+    history = load_history()
+    samples = history["samples"]
+    if samples and time.time() - samples[-1].get("epoch", 0) < SAMPLE_GAP_SECONDS:
+        return
+    history["samples"] = samples[-(MAX_SAMPLES - 1):] + [{
+        "when": now_stamp(),
+        "epoch": time.time(),
+        "free": data["pooled"].get("free"),
+        "used": data["pooled"].get("used"),
+    }]
+    save_history(history)
+
+
+def record_check(result: dict, output: str) -> None:
+    history = load_history()
+    differ = re.search(r"(\d+) of them differ", output)
+    if differ:
+        summary = f"{differ.group(1)} file(s) differ"
+    elif "All shared files match" in output:
+        summary = "no differences"
+    elif result.get("ok"):
+        summary = "finished"
+    else:
+        summary = "check failed"
+    history["checks"] = history["checks"][-(MAX_CHECKS - 1):] + [{
+        "when": now_stamp(),
+        "ok": result.get("ok", False),
+        "code": result.get("code"),
+        "summary": summary,
+    }]
+    save_history(history)
 
 
 def tool_version() -> str:
@@ -83,6 +155,26 @@ def members_json() -> list[dict]:
         return []
 
 
+def providers_json() -> list[dict]:
+    try:
+        proc = run_cloudpool(["providers", "list", "--alive", "--json"], timeout=60)
+        data = json.loads(proc.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+    rows = []
+    for pid, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        rows.append({
+            "id": pid,
+            "name": entry.get("display_name") or pid,
+            "free_gb": entry.get("free_gb"),
+            "rclone_type": entry.get("rclone_type"),
+        })
+    rows.sort(key=lambda row: (-(row.get("free_gb") or 0), row["id"]))
+    return rows
+
+
 def stats(refresh: bool = False) -> dict:
     age = time.time() - STATS_CACHE["when"]
     if not refresh and STATS_CACHE["data"] is not None and age < STATS_CACHE_SECONDS:
@@ -95,15 +187,20 @@ def stats(refresh: bool = False) -> dict:
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         data = {"error": f"stats did not run: {exc}"}
     STATS_CACHE.update(when=time.time(), data=data)
+    add_sample(data)
     return data
 
 
 def status() -> dict:
     state = read_state()
     saved = (state.get("pools") or {}).get("default") or {}
+    members = members_json()
+    known = {row.get("member") for row in members}
+    choices = [row for row in providers_json() if row["id"] not in known]
+    history = load_history()
     return {
         "version": tool_version(),
-        "members": members_json(),
+        "members": members,
         "local": state.get("local"),
         "pool": {
             "remote": saved.get("remote") or "cloudpool",
@@ -112,15 +209,34 @@ def status() -> dict:
             "built": bool(saved),
         },
         "checks": doctor_lines(),
+        "providers": choices,
+        "last_check": (history["checks"] or [None])[-1],
     }
 
 
-def run_action(name: str) -> dict:
+def run_action(name: str, provider: str = "") -> dict:
     commands = {
         "pool": (["pool"], 240),
         "verify": (["verify"], 600),
         "stats": (["stats"], 300),
     }
+    if name == "add":
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", provider or ""):
+            return {"ok": False, "code": 2, "output": "Pick a provider from the list."}
+        entry = next((row for row in providers_json() if row["id"] == provider), None)
+        if entry is None:
+            return {"ok": False, "code": 2, "output": f"unknown provider: {provider}"}
+        try:
+            proc = run_cloudpool(["add", provider], timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "code": 2, "output": f"add did not run: {exc}"}
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        hint = ""
+        if proc.returncode == 0:
+            hint = (f'Sign in once in a terminal: rclone config create {provider} '
+                    f'{entry.get("rclone_type") or provider}')
+        return {"ok": proc.returncode == 0, "code": proc.returncode,
+                "output": output, "hint": hint}
     if name not in commands:
         return {"ok": False, "code": 2, "output": f"unknown action: {name}"}
     args, timeout = commands[name]
@@ -131,7 +247,10 @@ def run_action(name: str) -> dict:
     output = ((proc.stdout or "") + (proc.stderr or "")).strip()
     if name == "stats":
         STATS_CACHE.update(when=0.0, data=None)
-    return {"ok": proc.returncode == 0, "code": proc.returncode, "output": output}
+    result = {"ok": proc.returncode == 0, "code": proc.returncode, "output": output}
+    if name == "verify":
+        record_check(result, output)
+    return result
 
 
 PAGE = """<!doctype html>
@@ -144,7 +263,7 @@ PAGE = """<!doctype html>
   :root {
     --ink: #1c2333; --soft: #5b6478; --line: #e3e7ef; --bg: #f5f6fa;
     --card: #ffffff; --accent: #4f5bd5; --accent-soft: #eceefe;
-    --good: #1f8a5f; --warn: #b26a00;
+    --good: #1f8a5f; --warn: #b26a00; --bad: #b42318;
   }
   * { box-sizing: border-box; }
   body {
@@ -156,16 +275,17 @@ PAGE = """<!doctype html>
   h1 { font-size: 24px; margin: 0; letter-spacing: -0.2px; }
   .version { color: var(--soft); font-size: 13px; }
   .sub { color: var(--soft); margin: 6px 0 24px; font-size: 14px; }
-  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
   .card {
     background: var(--card); border: 1px solid var(--line); border-radius: 12px;
     padding: 16px 18px;
   }
   .label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--soft); }
-  .big { font-size: 26px; font-weight: 600; margin-top: 4px; }
+  .big { font-size: 24px; font-weight: 600; margin-top: 4px; }
   .hint { color: var(--soft); font-size: 13px; margin-top: 2px; }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-  .dot.on { background: var(--good); } .dot.off { background: #c9cedb; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+  .pill.off { background: #f1f2f6; color: var(--soft); }
+  .pill.bad { background: #fdecec; color: var(--bad); }
   section { margin-top: 26px; }
   h2 { font-size: 15px; margin: 0 0 10px; }
   table { width: 100%; border-collapse: collapse; }
@@ -175,10 +295,8 @@ PAGE = """<!doctype html>
   .right { text-align: right; }
   .bar { height: 6px; background: #edf0f6; border-radius: 4px; overflow: hidden; margin-top: 6px; }
   .bar > span { display: block; height: 100%; background: var(--accent); }
-  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
-  .pill.off { background: #f1f2f6; color: var(--soft); }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; }
-  button {
+  button, select {
     font: inherit; border: 1px solid var(--line); background: #fff; color: var(--ink);
     padding: 9px 16px; border-radius: 9px; cursor: pointer;
   }
@@ -194,6 +312,10 @@ PAGE = """<!doctype html>
   .check { font-size: 12.5px; color: var(--soft); background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
   .empty { color: var(--soft); font-size: 14px; }
   code { background: #eef0f7; padding: 1px 6px; border-radius: 5px; font-size: 13px; }
+  .connect { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .connect select { min-width: 230px; }
+  #chart { width: 100%; height: 150px; display: block; margin-top: 8px; }
+  .legend { display: flex; gap: 16px; color: var(--soft); font-size: 12.5px; margin-top: 6px; }
   footer { color: var(--soft); font-size: 12.5px; margin-top: 30px; }
 </style>
 </head>
@@ -221,6 +343,11 @@ PAGE = """<!doctype html>
       <div class="big" id="membercount">-</div>
       <div class="hint" id="policy"></div>
     </div>
+    <div class="card">
+      <div class="label">Last copy check</div>
+      <div class="big" id="lastcheck">-</div>
+      <div class="hint" id="lastcheckwhen">no check yet</div>
+    </div>
   </div>
 
   <div class="checks" id="checks"></div>
@@ -235,8 +362,29 @@ PAGE = """<!doctype html>
         <tbody id="members"></tbody>
       </table>
       <p class="empty" id="emptymembers" hidden>
-        No members yet. In a terminal run <code>python cloudpool.py add mega</code> or
-        <code>python cloudpool.py local C:/CloudPoolDisk</code>.
+        No members yet. Use the Connect box below, or run <code>python cloudpool.py add mega</code>.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Free space over time</h2>
+    <div class="card">
+      <svg id="chart" viewBox="0 0 600 150" preserveAspectRatio="none" role="img" aria-label="Free space history"></svg>
+      <div class="legend" id="legend">No samples yet.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Connect an account</h2>
+    <div class="card">
+      <div class="connect">
+        <select id="provider"></select>
+        <button class="primary" onclick="connectProvider()">Add to the pool</button>
+      </div>
+      <p class="empty" style="margin-top:10px;">
+        Adding puts the account in the pool list. The sign-in itself happens once in a
+        terminal, because rclone asks for the password there.
       </p>
     </div>
   </section>
@@ -269,9 +417,35 @@ async function get(path) {
 }
 
 function badge(ready) {
-  return ready
-    ? '<span class="pill">ready</span>'
-    : '<span class="pill off">not set</span>';
+  return ready ? '<span class="pill">ready</span>' : '<span class="pill off">not set</span>';
+}
+
+function drawChart(samples) {
+  const chart = document.getElementById("chart");
+  const legend = document.getElementById("legend");
+  chart.innerHTML = "";
+  if (!samples || samples.length < 2) {
+    chart.style.height = "0";
+    legend.textContent = samples && samples.length
+      ? "One sample so far. Measure free space again later to draw the line."
+      : "No samples yet. Run Measure free space to start the history.";
+    return;
+  }
+  chart.style.height = "150px";
+  const values = samples.map(s => Number(s.free || 0));
+  const low = Math.min(...values), high = Math.max(...values);
+  const span = Math.max(high - low, 1);
+  const points = values.map((value, index) => {
+    const x = (index / (values.length - 1)) * 600;
+    const y = 140 - ((value - low) / span) * 120;
+    return x.toFixed(1) + "," + y.toFixed(1);
+  });
+  chart.innerHTML =
+    '<polyline fill="none" stroke="#4f5bd5" stroke-width="2.5" points="' + points.join(" ") + '"/>' +
+    '<polyline fill="none" stroke="#4f5bd5" stroke-opacity="0.12" stroke-width="10" points="' + points.join(" ") + '"/>';
+  legend.textContent = samples.length + " samples, " + samples[0].when.replace("T", " ") +
+    " to " + samples[samples.length - 1].when.replace("T", " ") +
+    ". Range " + size(low) + " to " + size(high) + " free.";
 }
 
 async function refresh() {
@@ -286,6 +460,13 @@ async function refresh() {
     document.getElementById("policy").textContent = "policy: " + pool.policy;
     document.getElementById("membercount").textContent = info.members.length;
 
+    const last = info.last_check;
+    document.getElementById("lastcheck").textContent = last
+      ? (last.summary === "no differences" ? "Clean" : last.summary)
+      : "-";
+    document.getElementById("lastcheckwhen").textContent = last
+      ? last.when.replace("T", " ") : "no check yet";
+
     const checks = document.getElementById("checks");
     checks.innerHTML = info.checks.map(line => '<span class="check">' + line + "</span>").join("");
 
@@ -293,18 +474,15 @@ async function refresh() {
     document.getElementById("emptymembers").hidden = members.length > 0;
     let stats = {};
     try { stats = await get("/api/stats"); } catch (error) { stats = { error: String(error) }; }
-    const rows = (stats.members || []);
     const byName = {};
-    for (const row of rows) byName[row.member] = row;
+    for (const row of (stats.members || [])) byName[row.member] = row;
 
-    const body = document.getElementById("members");
-    body.innerHTML = members.map(member => {
-      const name = member.member;
-      const row = byName[name] || {};
+    document.getElementById("members").innerHTML = members.map(member => {
+      const row = byName[member.member] || {};
       const used = row.used || 0, total = row.total || 0;
       const percent = total ? Math.min(100, (used / total) * 100) : 0;
       const remote = member.remote || member.path || "";
-      return "<tr><td><strong>" + name + "</strong></td><td>" + remote + "</td>" +
+      return "<tr><td><strong>" + member.member + "</strong></td><td>" + remote + "</td>" +
         '<td class="right">' + size(row.free) + "</td>" +
         '<td class="right">' + size(row.used) +
         '<div class="bar"><span style="width:' + percent.toFixed(1) + '%"></span></div></td>' +
@@ -313,12 +491,34 @@ async function refresh() {
 
     document.getElementById("free").textContent = stats.pooled ? size(stats.pooled.free) : "-";
     document.getElementById("measured").textContent =
-      stats.error ? stats.error
-      : "measured on " + (stats.measured || 0) + " member(s)";
+      stats.error ? stats.error : "measured on " + (stats.measured || 0) + " member(s)";
+
+    const select = document.getElementById("provider");
+    const current = info.providers || [];
+    if (!current.length) {
+      select.innerHTML = '<option value="">Every provider is already in the pool</option>';
+    } else {
+      select.innerHTML = current.map(row =>
+        '<option value="' + row.id + '">' + row.name +
+        (row.free_gb ? " - " + row.free_gb + " GB free" : "") + "</option>").join("");
+    }
+
+    const history = await get("/api/history");
+    drawChart(history.samples || []);
     document.getElementById("output").textContent = "Ready. Pick an action above.";
   } catch (error) {
-    document.getElementById("output").textContent = "Cannot reach the dashboard server. " + error;
+    document.getElementById("output").textContent =
+      "Cannot reach the dashboard server. " + error;
   }
+}
+
+async function post(payload) {
+  const response = await fetch("/api/action", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return await response.json();
 }
 
 async function act(name) {
@@ -327,15 +527,32 @@ async function act(name) {
   buttons.forEach(button => button.disabled = true);
   out.textContent = "Running " + name + "...";
   try {
-    const response = await fetch("/api/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: name })
-    });
-    const result = await response.json();
-    out.textContent = (result.ok ? "$ done\\n" : "$ exit " + result.code + "\\n") + (result.output || "no output");
+    const result = await post({ action: name });
+    out.textContent = (result.ok ? "$ done" : "$ exit " + result.code) +
+      "\\n" + (result.output || "no output");
     await refresh();
-    out.textContent = (result.ok ? "$ done\\n" : "$ exit " + result.code + "\\n") + (result.output || "no output");
+    out.textContent = (result.ok ? "$ done" : "$ exit " + result.code) +
+      "\\n" + (result.output || "no output");
+  } catch (error) {
+    out.textContent = "The action failed: " + error;
+  } finally {
+    buttons.forEach(button => button.disabled = false);
+  }
+}
+
+async function connectProvider() {
+  const select = document.getElementById("provider");
+  if (!select.value) return;
+  const out = document.getElementById("output");
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach(button => button.disabled = true);
+  out.textContent = "Adding " + select.value + "...";
+  try {
+    const result = await post({ action: "add", provider: select.value });
+    out.textContent = (result.ok ? "$ done" : "$ exit " + result.code) +
+      "\\n" + (result.output || "no output") +
+      (result.hint ? "\\n\\n" + result.hint : "");
+    await refresh();
   } catch (error) {
     out.textContent = "The action failed: " + error;
   } finally {
@@ -379,6 +596,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(status())
         elif path == "/api/stats":
             self.send_json(stats())
+        elif path == "/api/history":
+            data = load_history()
+            self.send_json({"samples": data["samples"], "checks": data["checks"]})
         else:
             self.send_json({"error": "not found"}, 404)
 
@@ -392,7 +612,8 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self.send_json({"ok": False, "code": 2, "output": "bad request"}, 400)
             return
-        self.send_json(run_action(str(payload.get("action") or "")))
+        self.send_json(run_action(str(payload.get("action") or ""),
+                                  str(payload.get("provider") or "")))
 
 
 def main() -> int:

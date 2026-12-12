@@ -168,6 +168,16 @@ the drive and choose Eject.
 ## Dashboard
 
 A local page shows the pool: free space, members, policy and health checks.
+It also keeps a small history in `~/.cloudpool/dashboard.json`.
+
+- **Connect.** Pick a provider and press Add to put it in the pool list. The
+  page then tells you the `rclone config create` command to sign in once in a
+  terminal.
+- **Verify.** Check copies from the page. The result and its time stay in a
+  card and in the history.
+- **Analytics.** Every space measurement becomes a sample, and the page draws
+  free space over time. Samples older than 240 are dropped.
+
 It has buttons to rebuild the pool, check copies and measure space again.
 
 ```bash
