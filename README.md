@@ -8,6 +8,8 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 [![Platform: Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)]()
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-success.svg)]()
+[![Release](https://img.shields.io/github/v/release/nikilan013-ship-it/cloudpool?display_name=tag)](https://github.com/nikilan013-ship-it/cloudpool/releases)
+[![Dashboard](https://img.shields.io/badge/screenshot-dashboard-blue.svg)](assets/dashboard.png)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support%20the%20project-FFDD00.svg?logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/nikilan013)
 
 cloudpool joins the cloud accounts you already own into one drive, using
@@ -23,6 +25,24 @@ local disk ─┐
 mega:       ├──► union remote  cloudpool: ──►  X:  (one drive)
 pcloud:     │
 drive:      ┘
+```
+
+## Quick start
+
+```bash
+python cloudpool.py services --notes   # what is available
+python cloudpool.py add mega           # add your account
+rclone config create mega mega         # sign in once
+python cloudpool.py pool               # build the union remote
+python cloudpool.py mount              # Windows: X:, elsewhere: ~/CloudPool
+```
+
+A pool needs at least two members. rclone does not accept a union with one
+upstream, so add a second account or a local folder:
+
+```bash
+python cloudpool.py local D:/Archive
+python cloudpool.py pool
 ```
 
 ## Features
@@ -67,26 +87,6 @@ drive:      ┘
 If rclone is installed by winget, its folder may not be on `PATH`. Copy
 `rclone.exe` to a folder that is, or add the folder to `PATH`. `doctor`
 reports what it finds.
-
-## Quick start
-
-```bash
-python cloudpool.py services --notes        # providers and their free tiers
-python cloudpool.py add mega                # add an account to the pool list
-rclone config create mega mega              # sign in once
-python cloudpool.py doctor                  # check rclone, WinFsp and members
-python cloudpool.py pool                    # build the union remote
-python cloudpool.py stats                   # measure real free space
-python cloudpool.py mount                   # Windows: X:, elsewhere: ~/CloudPool
-```
-
-A pool needs at least two members. rclone does not accept a union with one
-upstream. Add a second account, or a local folder:
-
-```bash
-python cloudpool.py local D:/Archive
-python cloudpool.py pool
-```
 
 ## Command reference
 
@@ -177,6 +177,8 @@ python cloudpool_dashboard.py
 The page opens at `http://127.0.0.1:8765/` and listens on this PC only. It
 needs no account and sends nothing to the internet. `CloudPool.bat` starts
 it with one double-click. Close the console window to stop it.
+
+![The cloudpool dashboard](assets/dashboard.png)
 
 ## Capacity, quota and health
 
