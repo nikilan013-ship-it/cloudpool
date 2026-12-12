@@ -474,12 +474,17 @@ def cmd_local(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_upstreams(state: dict) -> list[str]:
-    upstreams = [upstream_of(m) for m in state["members"]]
-    if state["local"]:
+def pool_remote(name: str | None) -> str:
+    name = (name or "default").strip() or "default"
+    return POOL_NAME if name == "default" else f"{POOL_NAME}-{name}"
+
+
+def build_upstreams(members: list[str], local: str | None) -> list[str]:
+    upstreams = [upstream_of(m) for m in members]
+    if local:
         # A local folder is an upstream too. rclone wants the path in quotes
         # when it has a space, and no "local=" prefix.
-        upstreams.append(f'"{state["local"]}"')
+        upstreams.append(f'"{local}"')
     return upstreams
 
 
@@ -489,7 +494,31 @@ def cmd_pool(args: argparse.Namespace) -> int:
         print("Nothing to pool. Add a member first:  python cloudpool.py add mega")
         return 2
 
-    upstreams = build_upstreams(state)
+    config = load_pool_config(getattr(args, "config", None))
+    policy = args.policy or config.get("default_policy") or "epmfs"
+    if args.mirror:
+        policy = "all"
+    if policy not in POLICIES:
+        print(f"error: unknown policy '{policy}'.", file=sys.stderr)
+        print("Known: " + ", ".join(POLICIES), file=sys.stderr)
+        return 2
+
+    members = list(state["members"])
+    if args.members:
+        wanted = [name.strip() for name in args.members.split(",") if name.strip()]
+        missing = [name for name in wanted if name not in members]
+        if missing:
+            print("error: not in the pool list: " + ", ".join(missing), file=sys.stderr)
+            return 2
+        members = wanted
+
+    if members:
+        members, notes = filter_members(policy, members, args, config)
+        for note in notes:
+            print(f"policy: {note}")
+
+    upstreams = build_upstreams(members, state["local"])
+    remote = pool_remote(args.pool_name)
     # The union backend refuses to point at a single upstream.
     if len(upstreams) < 2:
         print("error: a pool needs at least two members, and you have one.", file=sys.stderr)
@@ -498,36 +527,44 @@ def cmd_pool(args: argparse.Namespace) -> int:
         print("  python cloudpool.py local C:/path/to/folder", file=sys.stderr)
         return 2
 
-    missing = [m for m in state["members"] if m not in set(remote_names())]
+    missing = [m for m in members if m not in set(remote_names())]
     if missing and not args.dry_run:
         print("error: these remotes are not configured in rclone:", ", ".join(missing), file=sys.stderr)
         print("Configure each one once:  rclone config create <name> <type>", file=sys.stderr)
         return 2
 
-    # epmfs = existing path, most free space. New files go to the member
-    # with the most room that already has the folder.
-    create_policy = "all" if args.mirror else "epmfs"
+    create_policy = POLICIES[policy]["create_policy"]
+    try:
+        min_free = args.min_free or config.get("min_free") or "1G"
+        parse_size(min_free)
+    except ValueError:
+        min_free = "1G"
     args_list = [
-        "config", "create", POOL_NAME, "union",
+        "config", "create", remote, "union",
         "upstreams", " ".join(upstreams),
         "action_policy", "epall",
         "create_policy", create_policy,
         "search_policy", "ff",
-        "min_free_space", args.min_free,
+        "min_free_space", min_free,
     ]
     if args.dry_run:
+        print(f"policy {policy}: {POLICIES[policy]['reads']}")
         print("rclone " + " ".join(f'"{a}"' if " " in a else a for a in args_list))
         return 0
 
     run_rclone(args_list, check=True)
-    print(f"Pool remote '{POOL_NAME}:' is built from {len(upstreams)} member(s).")
-    if args.mirror:
-        print("Mode: mirror. Every write goes to every member (uses N copies of the space).")
-    else:
-        print("Mode: pool. Each file lands on one member with the most free space.")
+    state.setdefault("pools", {})[(args.pool_name or "default")] = {
+        "remote": remote,
+        "policy": policy,
+        "members": members,
+        "min_free": min_free,
+    }
+    save_state(state)
+    print(f"Pool remote '{remote}:' is built from {len(upstreams)} member(s), policy {policy}.")
+    print(f"New files: {POLICIES[policy]['reads']}.")
     print()
     print("Show real capacity:  python cloudpool.py stats")
-    print("Mount as a disk:     python cloudpool.py mount")
+    print(f"Mount as a disk:     python cloudpool.py mount --pool {args.pool_name or 'default'}")
     return 0
 
 
@@ -597,35 +634,68 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def bandwidth_limit(args: argparse.Namespace) -> str:
+    """rclone --bwlimit value from the flags the user gave."""
+    if getattr(args, "bwlimit_schedule", None):
+        return args.bwlimit_schedule
+    up = getattr(args, "bwlimit_up", None)
+    down = getattr(args, "bwlimit_down", None)
+    if up and down:
+        return f"{up}:{down}"
+    return up or down or ""
+
+
 def cmd_mount(args: argparse.Namespace) -> int:
     state = load_state()
     if not state["members"] and not state["local"]:
         print("The pool is empty. Add one:  python cloudpool.py add mega")
         return 2
-    if POOL_NAME not in set(remote_names()):
-        print(f"error: the pool remote '{POOL_NAME}:' does not exist yet.", file=sys.stderr)
-        print("Build it first:  python cloudpool.py pool", file=sys.stderr)
+
+    pool_name = args.pool or "default"
+    saved = (state.get("pools") or {}).get(pool_name) or {}
+    remote = saved.get("remote") or pool_remote(pool_name)
+    if remote not in set(remote_names()):
+        print(f"error: the pool remote '{remote}:' does not exist yet.", file=sys.stderr)
+        print(f"Build it first:  python cloudpool.py pool --pool-name {pool_name}", file=sys.stderr)
         return 2
 
     is_windows = platform.system() == "Windows"
     target = args.target or ("X:" if is_windows else str(Path.home() / "CloudPool"))
-    cache = Path(os.environ.get("TEMP", "/tmp")) / "cloudpool-cache"
+    cache = Path(os.environ.get("TEMP", "/tmp")) / f"cloudpool-cache-{pool_name}"
 
     command = [
-        "mount", f"{POOL_NAME}:", target,
-        "--vfs-cache-mode", "writes",
+        "mount", f"{remote}:", target,
+        "--vfs-cache-mode", args.cache_mode,
         "--vfs-cache-max-size", args.cache_size,
         "--cache-dir", str(cache),
-        "--dir-cache-time", "1m",
-        "--volname", "CloudPool",
+        "--dir-cache-time", args.dir_cache_time,
+        "--volname", args.volname,
     ]
+    if args.cache_max_age:
+        command.extend(["--vfs-cache-max-age", args.cache_max_age])
+    if args.read_only:
+        command.append("--read-only")
+    limit = bandwidth_limit(args)
+    if limit:
+        command.extend(["--bwlimit", limit])
+    # Extra rclone flags the provider asks for, from the registry.
+    for member in saved.get("members") or state["members"]:
+        for extra in (SERVICE_INDEX.get(member) or {}).get("mount_args") or []:
+            if extra not in command:
+                command.append(extra)
     if is_windows:
         command.append("--network-mode")
     elif args.daemon:
         command.append("--daemon")
 
+    if limit:
+        print(f"Bandwidth limit: {limit}")
+    if args.read_only:
+        print("Mounted read only.")
     print("Running:")
     print("  rclone " + " ".join(f'"{a}"' if " " in a else a for a in command))
+    if getattr(args, "dry_run", False):
+        return 0
     print()
     print(f"The drive '{target}' appears when the mount is ready. Press Ctrl+C to unmount.")
     if is_windows and not Path("C:/Program Files (x86)/WinFsp").exists() and not Path("C:/Program Files/WinFsp").exists():
@@ -924,6 +994,155 @@ def providers_import(args: argparse.Namespace) -> int:
         target.write_text(json.dumps({"id": pid, **entry}, indent=2) + "\n", encoding="utf-8")
         print(f"Imported '{pid}' -> {target}")
     print(f"{len(entries)} provider(s) imported into {folder}")
+    return 0
+
+
+# ---------------------------------------------------------------- policies
+
+# Each policy picks two things: which members join the pool, and what rclone
+# does with a new file. rclone's union backend decides the second part with
+# its create_policy setting, so a policy here is a name plus a filter.
+
+POLICIES: dict[str, dict] = {
+    "epmfs": {
+        "reads": "most free space, but only a member that already has the folder",
+        "create_policy": "epmfs",
+    },
+    "mfs": {
+        "reads": "the member with the most free space",
+        "create_policy": "mfs",
+    },
+    "lus": {
+        "reads": "the member with the least used space",
+        "create_policy": "lus",
+    },
+    "newest": {
+        "reads": "the member with the newest copy",
+        "create_policy": "newest",
+    },
+    "rand": {
+        "reads": "a random member",
+        "create_policy": "rand",
+    },
+    "all": {
+        "reads": "every member, so every write is a full copy",
+        "create_policy": "all",
+    },
+    "cost_aware": {
+        "reads": "free plans first, paid plans only when the free ones are full",
+        "create_policy": "epmfs",
+        "filter": "free_tier",
+    },
+    "tiered": {
+        "reads": "the members you list first, then the rest",
+        "create_policy": "epmfs",
+        "filter": "tier_order",
+    },
+    "quota_guard": {
+        "reads": "drop any member that is near its transfer limit or too full",
+        "create_policy": "epmfs",
+        "filter": "quota",
+    },
+}
+
+
+def load_pool_config(explicit: str | None = None) -> dict:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    candidates.append(state_dir() / "pool-config.json")
+    candidates.append(ROOT / "pool-config.json")
+    for path in candidates:
+        if path.is_file():
+            data = _read_json(path)
+            if data:
+                return data
+    return {}
+
+
+def free_space(member: str) -> int | None:
+    proc = run_rclone(["about", f"{member}:", "--json"])
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(json.loads(proc.stdout or "{}").get("free") or 0)
+    except json.JSONDecodeError:
+        return None
+
+
+def near_quota(member: str) -> str:
+    """'' when the member has room, else the reason to skip it."""
+    limits = quota_limits(member)
+    entry = load_quota()["providers"].get(member, {})
+    day_limit = limits.get("daily_download_gb")
+    if day_limit and used_today(entry, "download") >= day_limit * GB:
+        return f"daily download limit reached ({show_limit(day_limit)})"
+    month_limit = limits.get("monthly_download_gb")
+    if month_limit and used_month(entry, "download") >= month_limit * GB:
+        return f"monthly download limit reached ({show_limit(month_limit)})"
+    return ""
+
+
+def filter_members(policy: str, members: list[str], args, config: dict) -> tuple[list[str], list[str]]:
+    """Return (members to pool, notes about what was dropped)."""
+    info = POLICIES.get(policy) or {}
+    notes = []
+    original = list(members)
+    kind = info.get("filter")
+
+    if kind == "free_tier":
+        kept = []
+        for member in members:
+            tier = ((SERVICE_INDEX.get(member) or {}).get("tier") or "free").lower()
+            if tier in ("paid", "self-hosted"):
+                notes.append(f"{member}: paid plan, so it is left out of the write set")
+                continue
+            kept.append(member)
+        members = kept or members
+    elif kind == "tier_order":
+        order = args.tier_order or config.get("tier_order") or []
+        if isinstance(order, str):
+            order = [name.strip() for name in order.split(",") if name.strip()]
+        if order:
+            rank = {name: index for index, name in enumerate(order)}
+            members = sorted(members, key=lambda name: rank.get(name, len(rank)))
+            notes.append("order: " + ", ".join(members))
+    elif kind == "quota":
+        kept = []
+        for member in members:
+            reason = near_quota(member)
+            if reason:
+                notes.append(f"{member}: {reason}")
+                continue
+            kept.append(member)
+        members = kept
+        if not members:
+            notes.append("every member is over its limit; the pool keeps all of them")
+            members = original
+
+    try:
+        floor = parse_size(args.min_free or config.get("min_free") or "1G")
+    except ValueError:
+        floor = GB
+    kept = []
+    for member in members:
+        space = free_space(member)
+        if space is not None and space < floor:
+            notes.append(f"{member}: {human(space)} free, under the {human(floor)} floor")
+            continue
+        kept.append(member)
+    return (kept or members), notes
+
+
+def cmd_policies(args: argparse.Namespace) -> int:
+    print(f"{'POLICY':<12}{'RCLONE CREATE POLICY':<21}WHAT A NEW FILE DOES")
+    print("-" * 92)
+    for name, info in POLICIES.items():
+        print(f"{name:<12}{info['create_policy']:<21}{info['reads']}")
+    print("-" * 92)
+    print("Use one with:  python cloudpool.py pool --policy cost_aware")
+    print("Per-folder policies are not possible: rclone applies one policy to the")
+    print("whole union. Make a second pool instead:  pool --pool-name archive")
     return 0
 
 
@@ -1302,8 +1521,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pool", help="build or rebuild the union remote")
     p.add_argument("--dry-run", action="store_true", help="print the rclone command only")
     p.add_argument("--mirror", action="store_true", help="write every file to every member")
+    p.add_argument("--policy", help="epmfs, mfs, lus, newest, rand, all, cost_aware, tiered, quota_guard")
+    p.add_argument("--pool-name", help="name for a second pool (default: default)")
+    p.add_argument("--members", help="use only these members, for example mega,google")
+    p.add_argument("--tier-order", help="for policy tiered: members first, in this order")
+    p.add_argument("--config", help="path to pool-config.json")
     p.add_argument("--min-free", default="1G", help="skip members with less free space (default 1G)")
     p.set_defaults(func=cmd_pool)
+
+    p = sub.add_parser("policies", help="list the write policies")
+    p.set_defaults(func=cmd_policies)
 
     p = sub.add_parser("stats", help="measure real free space per member and pooled")
     p.add_argument("--cost", action="store_true", help="add the paid-price table")
@@ -1311,7 +1538,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("mount", help="mount the pool as a disk")
     p.add_argument("--target", help="drive letter on Windows, mount path elsewhere")
+    p.add_argument("--pool", help="which pool to mount (default: default)")
     p.add_argument("--cache-size", default="10G", help="local write cache size (default 10G)")
+    p.add_argument(
+        "--cache-mode",
+        default="writes",
+        choices=["off", "minimal", "writes", "full"],
+        help="rclone VFS cache mode (default writes)",
+    )
+    p.add_argument("--cache-max-age", help="drop cached files after this time, for example 1h")
+    p.add_argument("--dir-cache-time", default="1m", help="how long folder lists stay cached")
+    p.add_argument("--bwlimit-up", help="upload limit, for example 1M")
+    p.add_argument("--bwlimit-down", help="download limit, for example 10M")
+    p.add_argument(
+        "--bwlimit-schedule",
+        help='time based limits as rclone reads them, for example "08:00,500k 18:00,5M"',
+    )
+    p.add_argument("--read-only", action="store_true", help="mount without write access")
+    p.add_argument("--dry-run", action="store_true", help="print the rclone command only")
+    p.add_argument("--volname", default="CloudPool", help="name the drive shows")
     p.add_argument("--daemon", action="store_true", help="run in the background (not on Windows)")
     p.set_defaults(func=cmd_mount)
 

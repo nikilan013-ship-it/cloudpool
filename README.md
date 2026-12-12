@@ -117,12 +117,54 @@ python cloudpool.py pool
 
 ### Policies
 
-| Command | Behaviour |
+| Policy | What a new file does |
 | --- | --- |
-| `pool` (default) | Each new file goes to the member with the most free space. |
-| `pool --mirror` | Each new file goes to every member. Uses N copies of the space. |
-| `pool --min-free 5G` | Members with less than 5 GB free get no new files. |
-| `mount --cache-size 20G` | Bigger local write cache, for large uploads. |
+| `epmfs` (default) | Most free space, but only on a member that already has the folder. |
+| `mfs` | Most free space. |
+| `lus` | Least used member. |
+| `newest` | The member with the newest copy. |
+| `rand` | A random member. |
+| `all` | Every member, so each write is a full copy. Uses N copies of the space. |
+| `cost_aware` | Free plans first. Paid plans join only when the free ones are gone. |
+| `tiered` | The members you name in `--tier-order` come first. |
+| `quota_guard` | Drops a member near its transfer limit, or under `--min-free`. |
+
+```bash
+python cloudpool.py policies                    # list them in the tool
+python cloudpool.py pool --policy cost_aware
+python cloudpool.py pool --policy tiered --tier-order mega,google
+python cloudpool.py pool --min-free 5G          # drop members under 5 GB free
+python cloudpool.py pool --members mega,google  # use only these two
+```
+
+A policy is a name plus a filter. The last three also check each member
+with `rclone about` and leave out the ones with no room.
+
+There is no per-folder policy. rclone gives the whole union one policy,
+so use a second pool for an archive, for example:
+
+```bash
+python cloudpool.py pool --pool-name archive --policy quota_guard
+python cloudpool.py pool --pool-name mirror --policy all
+python cloudpool.py mount --pool archive --target A:
+python cloudpool.py mount --pool mirror --target M:
+```
+
+A named pool is a second rclone remote, `cloudpool-archive:` and so on.
+Each mount needs its own drive letter.
+
+### Mount speed and cache
+
+```bash
+python cloudpool.py mount --cache-size 20G      # bigger local write cache
+python cloudpool.py mount --cache-mode full     # off, minimal, writes or full
+python cloudpool.py mount --cache-max-age 1h    # drop cached files sooner
+python cloudpool.py mount --bwlimit-up 1M       # slow uploads
+python cloudpool.py mount --bwlimit-down 10M    # slow downloads
+python cloudpool.py mount --bwlimit-schedule "08:00,500k 18:00,5M"
+python cloudpool.py mount --read-only           # no writes at all
+python cloudpool.py mount --dry-run             # print the rclone command
+```
 
 Unmount: press Ctrl+C in the mount window. On Windows you can also
 right-click the drive and choose Eject.
@@ -243,6 +285,12 @@ Run on Windows 10 with rclone 1.76.1 and WinFsp 2.2:
 - `providers list`, `show`, `search`, `add`, `remove`, `validate`,
   `export` and `import` were run. `validate` found the two providers that
   rclone 1.76 cannot reach (MediaFire, Icedrive).
+- `policies` and `pool --policy` were run with every policy name. Two
+  named pools, `cloudpool-work:` and `cloudpool-mirror:`, were built from
+  two local remotes, and `mount --pool` picked the right one each time.
+- `mount --dry-run` with `--bwlimit-up 1M --bwlimit-down 10M`,
+  `--cache-mode full`, `--cache-max-age 1h` and `--read-only` printed the
+  expected rclone command.
 - `quota`, `quota add`, `quota reset`, `bonus`, `bonus --claim`,
   `stats --cost`, `doctor --deep`, `doctor --idle` and `doctor --speed`
   were run. `doctor --deep` reached `mega:` in 2.4 s and recorded the
