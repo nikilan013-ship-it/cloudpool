@@ -1,0 +1,150 @@
+# cloudpool
+
+Join the cloud storage accounts **you** own into one drive, using
+[rclone](https://rclone.org/).
+
+- One disk letter on Windows (or one mount path on Linux and macOS).
+- New files go to the member with the most free space.
+- Capacity is measured, not guessed.
+- No account creation. No shared logins. No automated sign-ups.
+
+## Read this first: the 36 TB list is dead
+
+A list that often goes around promises more than 36 TB of free storage.
+Here is the state of that list:
+
+| Service | Claimed | Now |
+| --- | --- | --- |
+| 360 Yunpan (yunpan.360.cn) | 360 GB, up to 36 TB | Closed in 2017. The 36 TB claim is gone. |
+| Copy.com | 15 GB | Closed in 2016. |
+| Hubic.com | 25 GB | Closed by OVH. |
+| Firedrive.com | 20 GB | Shut down. |
+| SurDoc.com | 100 GB | No working storage service found. |
+| Shared.com | 100 GB | Shut down. |
+| Ozibox.com | 100 GB | No working storage service found. |
+| MEGA | 50 GB | 20 GB free now. |
+| OneDrive | 15 GB | 5 GB since 2016. |
+| MediaFire | 10 GB | 10 GB, more from tasks. |
+| pCloud | 10 GB | 2 GB at sign-up, 10 GB after tasks and referrals. |
+| Box | 10 GB | 10 GB, but 250 MB per file on free. |
+| Adrive | 50 GB | Advertised. Verify before you count it. |
+
+Run `python cloudpool.py services` for the current table in the tool.
+
+One account per living provider sums to 89 GB with the table above,
+not 36 TB. That is more than 400 times short of 36 TB. Extra accounts
+do not fix this: most providers forbid several free accounts per person,
+and they delete idle or duplicated accounts.
+
+**You can reach many terabytes only by paying for it.** cloudpool still
+helps there: pool a paid 2 TB plan with your free tiers, and use one
+drive letter for all of them.
+
+## What cloudpool really does
+
+```
+local disk ─┐
+mega:       ├──► union cloudpool: ──► X:  (one drive)
+pcloud:     │
+drive:      ┘
+```
+
+The pool does not stripe a file across providers. Each file lands on
+one provider, chosen by policy. So:
+
+- Total free space adds up.
+- The biggest single file is limited by the provider that holds it
+  (Box free: 250 MB).
+- If one provider goes offline, only its files are missing.
+
+## Install
+
+1. Install rclone: <https://rclone.org/install/>
+2. On Windows, install WinFsp so a drive letter can appear:
+   <https://winfsp.dev/rel/>
+3. Get this repo:
+
+```bash
+git clone https://github.com/YOUR-NAME/cloudpool.git
+cd cloudpool
+```
+
+Python 3.9 or newer. No third-party packages.
+
+## Use
+
+```bash
+# 1. See which providers still exist
+python cloudpool.py services --notes
+
+# 2. Add a provider to the pool list
+python cloudpool.py add mega
+python cloudpool.py add pcloud --name pcloud-2
+
+# 3. Approve the login once (rclone asks for the password or opens a browser)
+rclone config create mega mega
+rclone config create pcloud-2 pcloud
+
+# 4. Check that the machine has what it needs
+python cloudpool.py doctor
+
+# 5. Build the pool
+python cloudpool.py pool
+
+# 6. Measure real free space
+python cloudpool.py stats
+
+# 7. Mount it as a drive
+#    Windows: drive X:
+python cloudpool.py mount
+#    Linux or macOS: ~/CloudPool, in the background
+python cloudpool.py mount --daemon
+```
+
+Add your own disk to the same drive letter:
+
+```bash
+python cloudpool.py local D:/Archive
+python cloudpool.py pool
+```
+
+### Policies
+
+| Command | Behaviour |
+| --- | --- |
+| `pool` (default) | Each new file goes to the member with the most free space. |
+| `pool --mirror` | Each new file goes to every member. Uses N copies of the space. |
+| `pool --min-free 5G` | Members with less than 5 GB free get no new files. |
+| `mount --cache-size 20G` | Bigger local write cache, for large uploads. |
+
+Unmount: press Ctrl+C in the mount window. On Windows you can also
+right-click the drive and choose Eject.
+
+## Use it from code
+
+The pool is a normal rclone remote, so every rclone command works:
+
+```bash
+rclone copy ./photos cloudpool:backup/photos
+rclone size cloudpool:
+rclone about cloudpool:
+```
+
+## Rules and limits
+
+- Use one account per provider, on the plan you signed up for. Many
+  providers cancel accounts that break this rule.
+- Free tiers change without notice. `stats` shows what you really have.
+- Some providers rate-limit reads and writes. Large copies can pause.
+- Keep a second copy of important data. A pool is not a backup.
+
+## Tested
+
+The tool builds and runs its own commands on Python 3.15 / Windows.
+`services`, `doctor`, `members`, `add`, `local` and `pool --dry-run`
+were run. `stats` and `mount` need rclone and WinFsp installed on your
+machine, so they were only checked for a clean error message.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
