@@ -27,6 +27,19 @@ pcloud:     │
 drive:      ┘
 ```
 
+![The cloudpool dashboard](assets/dashboard.png)
+
+## Download for Windows
+
+Get `CloudPool.exe` from the [latest release](https://github.com/nikilan013-ship-it/cloudpool/releases/latest). It is one file, about 7 MB, and needs no Python. It still needs rclone and WinFsp:
+
+```powershell
+winget install Rclone.Rclone
+winget install WinFsp.WinFsp
+```
+
+Double-click it to open the dashboard. In a terminal, type `.\CloudPool.exe` wherever this page says `python cloudpool.py`. Windows may say the publisher is unknown, because the file is not code-signed. The release page lists its SHA-256 so you can check your download. To update, download the newest file.
+
 ## Quick start
 
 ```bash
@@ -187,8 +200,6 @@ python cloudpool_dashboard.py
 The page opens at `http://127.0.0.1:8765/` and listens on this PC only. It
 needs no account and sends nothing to the internet. `CloudPool.bat` starts
 it with one double-click. Close the console window to stop it.
-
-![The cloudpool dashboard](assets/dashboard.png)
 
 ## Capacity, quota and health
 
@@ -409,6 +420,10 @@ erasure coding round trip.
 - Free tiers change. `stats` reports what a member has now.
 - Some providers rate-limit transfers. Large copies can pause.
 - A pool is not a backup. Keep a second copy of important data.
+
+## Questions and problems
+
+[Open an issue](https://github.com/nikilan013-ship-it/cloudpool/issues). This project does not take pull requests.
 
 ## Support the project
 
